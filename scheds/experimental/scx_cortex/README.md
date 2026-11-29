@@ -47,11 +47,17 @@ The prediction also places tasks:
   request and its response, is queued on the waker's CPU, which the waker is
   about to leave.
 - Otherwise the task is queued on its LLC's queue in deadline order. A CPU
-  that runs out of work prefers a task whose cache is still warm there, within
-  a small slack of the earliest deadline, or within a whole slice when the
-  earliest is a CPU hog.
-- A waking task predicted to be at least 4x shorter than a running one
-  preempts it when no CPU is idle.
+  that runs out of work takes the earliest deadline, unless that is a CPU hog
+  that ran elsewhere: then a task due within a slice of it whose cache is
+  still warm there goes first, so CPU hogs stop trading CPUs at every slice.
+- A waking task predicted to be at least 4x shorter than the task its LLC
+  runs longest preempts that one when no CPU is idle.
+
+The network matters most where a task has no history of its own: a process
+just forked inherits its parent's average, which says little about it, while
+the network learns what new tasks usually run like. For tools that coding
+agents fork and wait on, that cut the tail latency of a tool call by an
+order of magnitude compared with scheduling on the average alone.
 
 ## Typical Use Cases
 
@@ -66,8 +72,15 @@ No. This is an experiment.
 ## Limitations
 
 - cgroup CPU controls (`cpu.weight`, `cpu.max`) are not enforced.
-- Nice levels below 0 only order the queue: at the end of its slice a task
-  always gives way to a queued nice-0 task.
+- Nice levels are honoured more strictly than by EEVDF above 0 (on one CPU,
+  nice 0 against nice 10 gets about 20:1 of the CPU, EEVDF about 9:1), and
+  below 0 they only order the queue: at the end of its slice a task always
+  gives way to a queued nice-0 task, so no task waits more than a slice behind
+  a CPU hog of any priority.
+- Ordering by predicted burst favours tasks that block often. In a message
+  passing benchmark (`perf bench sched messaging`), consumers then run as
+  soon as one message arrives, and the scheduler switches tasks more often
+  than one that lets them batch.
 - CPU hotplug unloads the scheduler; the loader reloads it with the learned
   weights.
 
