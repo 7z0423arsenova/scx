@@ -21,6 +21,7 @@ comments in their `main.rs` or `*.bpf.c` files.
 
 # Schedulers
 
+- [scx_cortex](scx_cortex/README.md): EEVDF-style scheduler whose requests are CPU bursts predicted by a small neural network that learns online in BPF
 - [scx_flow](scx_flow/README.md)
 - [scx_mlfq](scx_mlfq/README.md)
 - [scx_reevdf](scx_reevdf/README.md): EEVDF cid-form scheduler written in Rust BPF, a port of scx_eevdf

@@ -1,0 +1,970 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Copyright (c) 2026 Arsenova <arsenova@a7snv.com>
+ *
+ * scx_cortex: a scheduler that predicts how long each task will run, with a
+ * small neural network that learns online inside the BPF program.
+ *
+ * When a task wakes up, the network (nn.h) predicts its next CPU burst, the
+ * time it will run before it blocks again, from its burst history, how long
+ * it slept, who woke it, how often it wakes others and its weight. The
+ * prediction is the request size of an EEVDF-style virtual deadline:
+ *
+ *   req      = max(predicted burst, CPU time used so far in this burst)
+ *   deadline = vruntime + req / weight
+ *   slice    = clamp(2 * req, slice_min, slice_max)
+ *
+ * Short tasks get early deadlines and run first; CPU hogs wait, and vruntime
+ * keeps long-run shares fair. A burst that outlives its prediction only gets
+ * a later deadline and a longer slice, so a wrong prediction costs at most
+ * what the burst has already shown, and claiming to be short doesn't pay.
+ *
+ * When the burst ends, its length is the training label. The network is
+ * trained only on the bursts it got wrong by more than a margin (a dead zone,
+ * as in set-membership adaptive filters and perceptron branch predictors),
+ * which keeps the learning cost off the bursts it already predicts, and at
+ * most once per train_gap_ns on each CPU. Gradients are summed per CPU and
+ * applied to the shared weights every NN_BATCH samples without a lock.
+ *
+ * The prediction also places the task:
+ *
+ *  - A waking task goes to an idle CPU when there is one. On a machine with
+ *    faster and slower CPUs, a task predicted to run long prefers an idle
+ *    fast CPU, and one that keeps running on a slow CPU moves up to a fast
+ *    one that goes idle. Short tasks take any idle CPU.
+ *  - Otherwise it is queued on its LLC's queue in deadline order. A CPU that
+ *    runs out of work takes the earliest deadline, or a task that last ran
+ *    on it when that one is due within affinity_slack_ns of the earliest, so
+ *    CPU hogs stop bouncing between CPUs at every slice.
+ *  - A waking task predicted to be much shorter than a running one preempts
+ *    it when no CPU is idle.
+ *
+ * On CPU hotplug the kernel unloads the scheduler and the loader reloads it,
+ * keeping the learned weights.
+ */
+#include <scx/common.bpf.h>
+#include "intf.h"
+#include "nn.h"
+
+char _license[] SEC("license") = "GPL";
+
+#ifndef PF_KTHREAD
+#define PF_KTHREAD		0x00200000
+#endif
+
+#define PEEK_MAX		8	/* queued tasks a dispatch looks at */
+#define PREEMPT_SCAN		16	/* CPUs a wakeup looks at to preempt */
+#define NICE0_WEIGHT		100	/* p->scx.weight at nice 0 */
+
+enum {
+	PRED_NONE,
+	PRED_EWMA,		/* only the exponential average was computed */
+	PRED_NN,		/* the network ran too */
+};
+
+const volatile u64 slice_max_ns = 5000ULL * 1000;
+const volatile u64 slice_min_ns = 200ULL * 1000;
+const volatile u64 lag_ns = 20000ULL * 1000;
+const volatile u64 affinity_slack_ns = 500ULL * 1000;
+const volatile u64 fast_min_ns = 1000ULL * 1000;
+const volatile u64 handoff_ns = 100ULL * 1000;
+const volatile u64 train_gap_ns = 10ULL * 1000;
+const volatile s32 train_margin = NN_ONE / 8;
+const volatile u32 lr_shift = 8;
+const volatile u32 mode = MODE_LEARN;
+const volatile u32 nr_llcs = 1;
+const volatile bool have_fast;
+const volatile bool no_preempt;
+const volatile bool skip_easy = true;
+const volatile u32 cpu_llc[MAX_CPUS];
+const volatile u8 cpu_fast[MAX_CPUS];
+
+struct nn_model model;
+struct cortex_sample samples[NR_SAMPLES];
+u64 sample_seq;
+
+static u64 vtime_now;
+
+private(CORTEX) struct bpf_cpumask __kptr *fast_cpumask;
+
+UEI_DEFINE(uei);
+
+struct task_ctx {
+	struct nn_hist hist;
+	struct nn_cache c;	/* inputs and activations of the last prediction */
+	u64 vruntime;
+	u64 run_at;		/* when it last started running */
+	u64 sleep_at;		/* when it last blocked */
+	u64 woke_at;		/* when it last woke another task */
+	u64 burst_ns;		/* CPU time since it woke (or since the last cut) */
+	u64 pred_ns;		/* predicted length of the current burst */
+	s32 promote;		/* fast CPU to move to + 1, or 0 */
+	u8 need_pred;		/* predict before it is queued again */
+	u8 has_pred;		/* c holds a prediction waiting for its label: PRED_* */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct task_ctx);
+} task_ctxs SEC(".maps");
+
+/* per-CPU learning state, so the hot path never writes shared lines */
+struct learn_ctx {
+	struct nn_grad grad;	/* gradient sum since the last weight update */
+	u64 train_at;		/* when this CPU last learned from a burst */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct learn_ctx);
+} learn_ctxs SEC(".maps");
+
+/* what each CPU runs, read by other CPUs for wakeup preemption */
+struct cpu_run {
+	u64 deadline;
+	u64 req;		/* 0 while none of our tasks runs */
+	u64 since;		/* bpf_ktime_get_ns(): other CPUs compare it */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cpu_run);
+} cpu_runs SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cortex_stats);
+} stats SEC(".maps");
+
+static struct task_ctx *tctx_get(const struct task_struct *p)
+{
+	return bpf_task_storage_get(&task_ctxs, (struct task_struct *)p, 0, 0);
+}
+
+static struct cortex_stats *stats_get(void)
+{
+	u32 zero = 0;
+
+	return bpf_map_lookup_elem(&stats, &zero);
+}
+
+#define STAT_INC(field)						\
+	do {							\
+		struct cortex_stats *__s = stats_get();		\
+		if (__s)					\
+			__s->field++;				\
+	} while (0)
+
+static struct cpu_run *cpu_run_get(void)
+{
+	u32 zero = 0;
+
+	return bpf_map_lookup_elem(&cpu_runs, &zero);
+}
+
+/*
+ * The mask keeps the index provably in range for the verifier, whatever
+ * registers the compiler uses for the check and the access; the barrier keeps
+ * the compiler from dropping the mask as redundant.
+ */
+static u32 llc_of(s32 cpu)
+{
+	u32 i = cpu;
+
+	if (i >= MAX_CPUS)
+		return 0;
+	barrier_var(i);
+	return cpu_llc[i & (MAX_CPUS - 1)];
+}
+
+static bool is_fast(s32 cpu)
+{
+	u32 i = cpu;
+
+	if (i >= MAX_CPUS)
+		return false;
+	barrier_var(i);
+	return cpu_fast[i & (MAX_CPUS - 1)];
+}
+
+static u64 task_req(const struct task_ctx *t)
+{
+	return t->pred_ns > t->burst_ns ? t->pred_ns : t->burst_ns;
+}
+
+static u64 task_slice(const struct task_ctx *t)
+{
+	u64 slice = task_req(t) * 2;
+
+	if (slice < slice_min_ns)
+		slice = slice_min_ns;
+	if (slice > slice_max_ns)
+		slice = slice_max_ns;
+	return slice;
+}
+
+static u64 task_deadline(const struct task_struct *p, const struct task_ctx *t)
+{
+	return t->vruntime + scale_by_task_weight_inverse(p, task_req(t));
+}
+
+/* Tasks that want the fast CPUs: those that run long between sleeps. */
+static bool wants_fast(const struct task_struct *p, const struct task_ctx *t)
+{
+	return have_fast && p->nr_cpus_allowed > 1 && task_req(t) >= fast_min_ns;
+}
+
+static u64 slept_ns(const struct task_ctx *t, u64 now)
+{
+	return time_before(t->sleep_at, now) ? now - t->sleep_at : 0;
+}
+
+/* The gap z of @t waking others, counting the time since it last did. */
+static s32 wake_gap(const struct task_ctx *t, u64 now)
+{
+	s32 since = t->woke_at ? nn_gap_z(now - t->woke_at) : NN_Z_MAX;
+
+	return since > t->hist.wake_gap ? since : t->hist.wake_gap;
+}
+
+/*
+ * The network's forward and backward passes are global functions, so the
+ * verifier checks each of them once instead of at every call site, where
+ * their branches would multiply with those of the caller.
+ */
+__noinline int cortex_nn_predict(struct nn_hist *hs, struct nn_cache *c,
+				 struct nn_wakeup *w, int skip)
+{
+	if (!hs || !c || !w)
+		return 0;
+	nn_features(c->x, hs, w);
+	if (skip)
+		return c->pick = c->x[F_EWMA];
+	nn_forward(&model, c);
+	if (mode == MODE_EWMA)
+		return c->pick = c->x[F_EWMA];
+	return nn_pick(hs, c);
+}
+
+/* Add the gradient for @target to @g; apply the batch when full. */
+__noinline int cortex_nn_learn(struct nn_cache *c, struct nn_grad *g,
+			       int target)
+{
+	if (!c || !g)
+		return 0;
+	nn_backward(&model, g, c, target);
+	if (g->n < NN_BATCH)
+		return 0;
+	nn_apply(&model, g, lr_shift);
+	return 1;
+}
+
+/*
+ * Skip the network for a task the exponential average already predicts within
+ * the dead zone, and at least as well as the network: it has nothing to gain
+ * from it. 1 in 8 of its wakeups still run it, so the network's track record
+ * for the task stays current.
+ */
+static bool skip_network(const struct nn_hist *hs)
+{
+	return mode != MODE_EWMA && skip_easy && hs->nr >= 4 &&
+	       hs->err_ewma <= train_margin && hs->err_ewma <= hs->err_nn &&
+	       (bpf_get_prandom_u32() & 7);
+}
+
+static void predict(struct task_struct *p, struct task_ctx *t,
+		    struct nn_wakeup *w)
+{
+	bool skip = skip_network(&t->hist);
+	s32 z = cortex_nn_predict(&t->hist, &t->c, w, skip);
+
+	t->pred_ns = nn_unz(z);
+	t->has_pred = skip ? PRED_EWMA : PRED_NN;
+	t->need_pred = 0;
+}
+
+/* Predict for a task that is queued without a wakeup we could look at. */
+static void predict_plain(struct task_struct *p, struct task_ctx *t, u64 now,
+			  u64 sleep_ns)
+{
+	struct nn_wakeup w = {
+		.sleep_ns = sleep_ns,
+		.weight = p->scx.weight,
+		.wake_gap = wake_gap(t, now),
+	};
+
+	predict(p, t, &w);
+}
+
+static void record_sample(struct task_struct *p, struct task_ctx *t, u64 burst)
+{
+	u64 seq = __sync_fetch_and_add(&sample_seq, 1);
+	struct cortex_sample *e = &samples[seq & (NR_SAMPLES - 1)];
+
+	e->nn_ns = nn_unz(nn_out(&t->c));
+	e->ewma_ns = nn_unz(t->c.x[F_EWMA]);
+	e->actual_ns = burst;
+	e->pid = p->pid;
+	e->used_nn = t->c.pick == nn_out(&t->c);
+	bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), p->comm);
+	barrier();
+	WRITE_ONCE(e->seq, seq + 1);
+}
+
+/*
+ * Learn from one labelled prediction: only from one the network got wrong by
+ * more than train_margin (and from 1 in 16 of the others, so it keeps
+ * calibrated), and within this CPU's training budget.
+ */
+static void learn(struct task_ctx *t, s32 target, u64 now,
+		  struct cortex_stats *s)
+{
+	struct learn_ctx *lc;
+	u32 zero = 0;
+
+	if (mode == MODE_FROZEN)
+		return;
+	if (nn_abs(nn_out(&t->c) - target) <= train_margin &&
+	    (bpf_get_prandom_u32() & 15)) {
+		s->nr_easy++;
+		return;
+	}
+	lc = bpf_map_lookup_elem(&learn_ctxs, &zero);
+	if (!lc)
+		return;
+	if (now - lc->train_at < train_gap_ns) {
+		s->nr_busy++;
+		return;
+	}
+	lc->train_at = now;
+	s->nr_learn++;
+
+	if (cortex_nn_learn(&t->c, &lc->grad, target))
+		s->nr_update++;
+}
+
+/*
+ * A burst of @burst ns ended or was cut: score the prediction made for it,
+ * learn from the error, and push the burst into the task's history.
+ */
+static void finish_burst(struct task_struct *p, struct task_ctx *t, u64 burst,
+			 u64 now)
+{
+	struct cortex_stats *s = stats_get();
+	s32 target = nn_z(burst);
+
+	if (t->has_pred == PRED_EWMA && s) {
+		s32 ee = nn_abs(t->c.x[F_EWMA] - target);
+
+		s->nr_burst++;
+		s->err_ewma += ee;
+		s->err_pick += ee;
+		t->hist.err_ewma += (ee - t->hist.err_ewma) >> 3;
+	} else if (t->has_pred == PRED_NN && s) {
+		s->nr_burst++;
+		s->nr_infer++;
+		s->err_nn += nn_abs(nn_out(&t->c) - target);
+		s->err_ewma += nn_abs(t->c.x[F_EWMA] - target);
+		s->err_pick += nn_abs(t->c.pick - target);
+		if (t->c.pick == nn_out(&t->c))
+			s->nr_pick_nn++;
+		if (!(s->nr_infer & (SAMPLE_EVERY - 1)))
+			record_sample(p, t, burst);
+		nn_track(&t->hist, &t->c, target);
+		learn(t, target, now, s);
+	}
+	t->has_pred = 0;
+	nn_hist_push(&t->hist, target);
+}
+
+/* Charge the CPU time @p used since run_at; cut bursts at NN_CAP_NS. */
+static void account(struct task_struct *p, struct task_ctx *t, u64 now)
+{
+	u64 ran = time_before(t->run_at, now) ? now - t->run_at : 0;
+
+	t->run_at = now;
+	t->burst_ns += ran;
+	t->vruntime += scale_by_task_weight_inverse(p, ran);
+
+	if (t->burst_ns >= NN_CAP_NS) {
+		finish_burst(p, t, NN_CAP_NS, now);
+		t->burst_ns -= NN_CAP_NS;
+		predict_plain(p, t, now, 0);
+		STAT_INC(nr_chunk);
+	}
+}
+
+/*
+ * The task that runs on this CPU now woke @t: note it as one of the inputs
+ * of @t's prediction, and as a wakeup @waker did.
+ */
+static s32 note_waker(u64 now)
+{
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *w;
+
+	if (cur->flags & PF_KTHREAD)
+		return 0;
+	w = tctx_get(cur);
+	if (!w)
+		return 0;
+	if (w->woke_at)
+		nn_hist_woke(&w->hist, now - w->woke_at);
+	w->woke_at = now;
+	return w->hist.ewma;
+}
+
+static s32 pick_idle(struct task_struct *p, struct task_ctx *t, s32 prev_cpu,
+		     u64 wake_flags, struct cortex_stats *s)
+{
+	struct bpf_cpumask *fast;
+	s32 cpu;
+
+	if (wants_fast(p, t)) {
+		fast = fast_cpumask;
+		if (fast) {
+			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
+						     cast_mask(fast), 0);
+			if (cpu >= 0) {
+				if (s)
+					s->nr_fast++;
+				return cpu;
+			}
+		}
+	}
+	return scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, p->cpus_ptr, 0);
+}
+
+/*
+ * A synchronous wakeup where both the waker and the wakee are predicted to
+ * run briefly, like the two ends of a request and its response: queue the
+ * wakee on the waker's CPU, which the waker is about to leave. It runs there
+ * next, with the cache the waker just warmed, and takes no CPU from anyone.
+ */
+static bool handoff(struct task_struct *p, struct task_ctx *t, u64 wake_flags,
+		    u64 now)
+{
+	struct task_struct *cur;
+	struct task_ctx *w;
+	s32 cpu;
+
+	if (!handoff_ns || !(wake_flags & SCX_WAKE_SYNC) ||
+	    task_req(t) > handoff_ns)
+		return false;
+	cur = bpf_get_current_task_btf();
+	if (cur->flags & PF_KTHREAD)
+		return false;
+	w = tctx_get(cur);
+	if (!w || w->pred_ns > handoff_ns ||
+	    w->burst_ns + (now - w->run_at) > handoff_ns)
+		return false;
+	cpu = bpf_get_smp_processor_id();
+	return bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+	       !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
+}
+
+s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
+		   u64 wake_flags)
+{
+	struct task_ctx *t = tctx_get(p);
+	struct cortex_stats *s;
+	u64 now;
+	s32 cpu;
+
+	if (!t)
+		return prev_cpu;
+
+	now = scx_bpf_now();
+	if (t->need_pred) {
+		struct nn_wakeup w = {
+			.sleep_ns = slept_ns(t, now),
+			.weight = p->scx.weight,
+			.waker = note_waker(now),
+			.wake_gap = wake_gap(t, now),
+			.sync = !!(wake_flags & SCX_WAKE_SYNC),
+		};
+		predict(p, t, &w);
+	}
+
+	if (handoff(p, t, wake_flags, now)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(t), 0);
+		STAT_INC(nr_handoff);
+		return bpf_get_smp_processor_id();
+	}
+
+	/*
+	 * With SYNC the kernel may pick the waker's busy CPU while others
+	 * idle; with a shared queue that only adds waiting.
+	 */
+	s = stats_get();
+	cpu = pick_idle(p, t, prev_cpu, wake_flags & ~SCX_WAKE_SYNC, s);
+	if (cpu >= 0) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(t), 0);
+		if (s)
+			s->nr_direct++;
+		return cpu;
+	}
+	return prev_cpu;
+}
+
+/*
+ * No CPU is idle for a waking task: preempt the CPU of its LLC that runs the
+ * task predicted to run longest, if that one is predicted to run at least 4x
+ * longer than the waking task, has a later deadline and has had a minimal
+ * run. The task's own CPU is looked at first and wins a tie.
+ */
+static void try_preempt(struct task_struct *p, struct task_ctx *t, u64 deadline)
+{
+	u64 now = bpf_ktime_get_ns(), req = task_req(t), best_req = 0;
+	u32 nr = scx_bpf_nr_cpu_ids(), own, zero = 0, i;
+	s32 start = scx_bpf_task_cpu(p), cpu, best = -1;
+	struct cpu_run *r;
+
+	if (no_preempt || start < 0 || !nr)
+		return;
+	own = llc_of(start);
+	bpf_for(i, 0, PREEMPT_SCAN) {
+		if (i >= nr)
+			break;
+		cpu = (start + i) % nr;
+		if (llc_of(cpu) != own || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+			continue;
+		r = bpf_map_lookup_percpu_elem(&cpu_runs, &zero, cpu);
+		if (!r || r->req <= best_req || req * 4 > r->req ||
+		    !time_before(deadline, r->deadline) ||
+		    time_before(now, r->since + slice_min_ns / 2))
+			continue;
+		best = cpu;
+		best_req = r->req;
+	}
+	if (best < 0)
+		return;
+	scx_bpf_kick_cpu(best, SCX_KICK_PREEMPT);
+	STAT_INC(nr_preempt);
+}
+
+void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
+{
+	struct task_ctx *t = tctx_get(p);
+	s32 cpu = scx_bpf_task_cpu(p), dst;
+	u64 slice, deadline, now;
+
+	if (!t) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_max_ns, enq_flags);
+		return;
+	}
+	now = scx_bpf_now();
+	if (t->need_pred)
+		predict_plain(p, t, now, slept_ns(t, now));
+	slice = task_slice(t);
+
+	/* the tick found it a fast CPU to move to */
+	if (t->promote) {
+		dst = t->promote - 1;
+		t->promote = 0;
+		if (bpf_cpumask_test_cpu(dst, p->cpus_ptr) &&
+		    scx_bpf_test_and_clear_cpu_idle(dst)) {
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | dst, slice,
+					   enq_flags);
+			scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
+			STAT_INC(nr_promote);
+			return;
+		}
+	}
+
+	/*
+	 * The last task of a CPU that found nothing else to run: keep it
+	 * there. Queueing it would let the first CPU out of work take it.
+	 */
+	if (enq_flags & SCX_ENQ_LAST) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, enq_flags);
+		return;
+	}
+
+	/*
+	 * Per-CPU kthreads (ksoftirqd, per-CPU kworkers) can't run anywhere
+	 * else, and whoever waits on them waits behind the current task: run
+	 * them next when they wake. A requeue after a full slice takes the
+	 * normal path, so a busy kthread can't monopolize its CPU.
+	 */
+	if ((enq_flags & SCX_ENQ_WAKEUP) && p->nr_cpus_allowed == 1 &&
+	    (p->flags & PF_KTHREAD)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice,
+				   enq_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
+		STAT_INC(nr_kthread);
+		return;
+	}
+
+	if (time_before(t->vruntime, vtime_now - lag_ns))
+		t->vruntime = vtime_now - lag_ns;
+	deadline = task_deadline(p, t);
+	scx_bpf_dsq_insert_vtime(p, llc_of(cpu), slice, deadline, enq_flags);
+	STAT_INC(nr_queued);
+
+	/* don't leave it queued while a CPU it may use sits idle */
+	dst = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+	if (dst >= 0)
+		scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
+	else if (enq_flags & SCX_ENQ_WAKEUP)
+		try_preempt(p, t, deadline);
+}
+
+/* May @p take the CPU from @prev, whose slice ended? See give_way(). */
+static bool may_take_over(const struct task_struct *p,
+			  const struct task_struct *prev, u64 prev_dl)
+{
+	return p->scx.weight >= NICE0_WEIGHT || p->scx.weight >= prev->scx.weight ||
+	       time_before(p->scx.dsq_vtime, prev_dl);
+}
+
+/* Does @p use whole slices? */
+static bool runs_long(const struct task_struct *p)
+{
+	struct task_ctx *t = tctx_get(p);
+
+	return t && task_req(t) * 2 >= slice_max_ns;
+}
+
+/*
+ * Move the task to run next from @dsq to @cpu: the first one it may take, or,
+ * among those due within the affinity slack of it, one that last ran on @cpu,
+ * whose cache is still warm here. When the first one runs long, the slack is
+ * a whole slice: it is a CPU hog, which loses nothing by waiting for one more
+ * slice, and hogs stop trading CPUs at every slice.
+ *
+ * With @prev, only tasks that may take the CPU from it count (see give_way()).
+ */
+static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
+{
+	struct task_struct *p;
+	u64 head = 0, slack = affinity_slack_ns;
+	bool found = false;
+	int n = 0;
+
+	bpf_for_each(scx_dsq, p, dsq, 0) {
+		if (++n > PEEK_MAX)
+			break;
+		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
+		    (prev && !may_take_over(p, prev, prev_dl)))
+			continue;
+		if (!found) {
+			if (!affinity_slack_ns || scx_bpf_task_cpu(p) == cpu) {
+				if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
+						     SCX_DSQ_LOCAL, 0))
+					return true;
+				continue;
+			}
+			found = true;
+			head = p->scx.dsq_vtime;
+			if (runs_long(p))
+				slack = slice_max_ns;
+			continue;
+		}
+		if (time_after(p->scx.dsq_vtime, head + slack))
+			break;
+		if (scx_bpf_task_cpu(p) == cpu &&
+		    scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0)) {
+			STAT_INC(nr_affine);
+			return true;
+		}
+	}
+	if (!found) {
+		/* past PEEK_MAX queued tasks, the first one may take over */
+		if (!prev || n > PEEK_MAX)
+			return scx_bpf_dsq_move_to_local(dsq, 0);
+		return false;
+	}
+
+	n = 0;
+	bpf_for_each(scx_dsq, p, dsq, 0) {
+		if (++n > PEEK_MAX)
+			break;
+		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
+		    (prev && !may_take_over(p, prev, prev_dl)))
+			continue;
+		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * @prev used up its slice but still wants to run. Move a queued task that may
+ * take over from it to @cpu (see take()), and say whether there was one.
+ *
+ * Any task of nice 0 or below may, as may any task of at least @prev's weight:
+ * every wait stays within a slice, whatever priority a CPU hog runs at. A
+ * background task (nice above 0) of lower weight may only once it is due
+ * before @prev, as in EEVDF, so it gets about its weight's share of the CPU
+ * instead of an equal turn.
+ */
+static bool give_way(s32 cpu, struct task_struct *prev, struct task_ctx *t)
+{
+	u64 floor = vtime_now - lag_ns, deadline;
+
+	/*
+	 * @prev's deadline as if it were requeued: a task woken straight onto
+	 * an idle CPU skipped enqueue(), and must not keep the CPU from
+	 * background tasks on credit from a long sleep.
+	 */
+	deadline = (time_before(t->vruntime, floor) ? floor : t->vruntime) +
+		   scale_by_task_weight_inverse(prev, task_req(t));
+	return take(cpu, llc_of(cpu), prev, deadline);
+}
+
+/* This CPU's queue is empty: take from the other LLCs'. */
+static bool steal(s32 cpu)
+{
+	u32 own = llc_of(cpu), i;
+
+	bpf_for(i, 0, nr_llcs) {
+		if (i >= MAX_LLCS)
+			break;
+		if (i == own)
+			continue;
+		if (scx_bpf_dsq_move_to_local(i, 0)) {
+			STAT_INC(nr_steal);
+			return true;
+		}
+	}
+	return false;
+}
+
+void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
+{
+	struct task_ctx *t = NULL;
+	struct cpu_run *r;
+
+	/*
+	 * If prev still wants to run, settle its time first: the kernel won't
+	 * call stopping()/running() for a task that goes on, and this also lets
+	 * a CPU hog's burst grow and be cut.
+	 */
+	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
+		t = tctx_get(prev);
+		if (t)
+			account(prev, t, scx_bpf_now());
+	}
+	if (!t) {
+		if (!take(cpu, llc_of(cpu), NULL, 0))
+			steal(cpu);
+		return;
+	}
+	if (give_way(cpu, prev, t))
+		return;
+	/* the tick wants it on a fast CPU: let it go through enqueue() */
+	if (t->promote)
+		return;
+	scx_bpf_task_set_slice(prev, task_slice(t));
+	r = cpu_run_get();
+	if (r) {
+		/* it has proven longer than predicted: let short wakers in */
+		r->req = task_req(t);
+		r->deadline = task_deadline(prev, t);
+	}
+	STAT_INC(nr_keep);
+}
+
+/*
+ * A task that runs long on a slow CPU while a fast one idles: end its slice,
+ * and enqueue() moves it there.
+ */
+void BPF_STRUCT_OPS(cortex_tick, struct task_struct *p)
+{
+	const struct cpumask *idle;
+	struct bpf_cpumask *fast;
+	struct task_ctx *t;
+	s32 cpu, dst;
+
+	if (!have_fast)
+		return;
+	cpu = scx_bpf_task_cpu(p);
+	if (is_fast(cpu))
+		return;
+	t = tctx_get(p);
+	if (!t || t->promote || !wants_fast(p, t) || t->burst_ns < slice_min_ns)
+		return;
+	fast = fast_cpumask;
+	if (!fast)
+		return;
+
+	idle = scx_bpf_get_idle_cpumask();
+	dst = bpf_cpumask_any_and_distribute(idle, cast_mask(fast));
+	scx_bpf_put_idle_cpumask(idle);
+	if (dst >= scx_bpf_nr_cpu_ids() || !bpf_cpumask_test_cpu(dst, p->cpus_ptr))
+		return;
+	t->promote = dst + 1;
+	scx_bpf_task_set_slice(p, 0);
+}
+
+void BPF_STRUCT_OPS(cortex_running, struct task_struct *p)
+{
+	struct task_ctx *t = tctx_get(p);
+	struct cpu_run *r;
+
+	if (!t)
+		return;
+	t->run_at = scx_bpf_now();
+	if (time_before(vtime_now, t->vruntime))
+		vtime_now = t->vruntime;
+
+	r = cpu_run_get();
+	if (r) {
+		r->req = task_req(t);
+		r->deadline = task_deadline(p, t);
+		r->since = bpf_ktime_get_ns();
+	}
+}
+
+void BPF_STRUCT_OPS(cortex_stopping, struct task_struct *p, bool runnable)
+{
+	struct task_ctx *t = tctx_get(p);
+	struct cpu_run *r;
+
+	if (t)
+		account(p, t, scx_bpf_now());
+
+	/*
+	 * The CPU may go idle or run a task of another class next, and neither
+	 * calls running(): until one of ours does, there is nothing to preempt.
+	 */
+	r = cpu_run_get();
+	if (r)
+		r->req = 0;
+}
+
+void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
+{
+	struct task_ctx *t;
+	u64 now;
+
+	if (!(deq_flags & SCX_DEQ_SLEEP))
+		return;
+	t = tctx_get(p);
+	if (!t)
+		return;
+
+	/* the burst is over: this is the label its prediction waited for */
+	now = scx_bpf_now();
+	if (t->burst_ns)
+		finish_burst(p, t, t->burst_ns, now);
+	t->burst_ns = 0;
+	t->sleep_at = now;
+	t->need_pred = 1;
+	t->promote = 0;
+}
+
+void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
+{
+	struct task_ctx *t = tctx_get(p);
+
+	if (!t)
+		return;
+	t->vruntime = vtime_now;
+	t->sleep_at = scx_bpf_now();
+	t->need_pred = 1;
+}
+
+s32 BPF_STRUCT_OPS(cortex_init_task, struct task_struct *p,
+		   struct scx_init_task_args *args)
+{
+	struct task_ctx *t, *parent;
+
+	t = bpf_task_storage_get(&task_ctxs, p, 0,
+				 BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!t)
+		return -ENOMEM;
+
+	nn_hist_init(&t->hist);
+	/*
+	 * A new thread starts from its creator's burst history, but not from
+	 * its track record: with no history of its own, the network's learned
+	 * priors (F_FRESH) are the better bet, and nn_pick() falls back for the
+	 * task if they prove wrong.
+	 */
+	if (args->fork) {
+		parent = tctx_get(bpf_get_current_task_btf());
+		if (parent) {
+			t->hist = parent->hist;
+			t->hist.err_nn = 0;
+			t->hist.err_ewma = 0;
+			t->hist.nr = 0;
+		}
+	}
+	t->need_pred = 1;
+	return 0;
+}
+
+static s32 init_fast_cpumask(void)
+{
+	struct bpf_cpumask *mask;
+	s32 cpu;
+
+	mask = bpf_cpumask_create();
+	if (!mask)
+		return -ENOMEM;
+	bpf_for(cpu, 0, MAX_CPUS) {
+		if (cpu >= scx_bpf_nr_cpu_ids())
+			break;
+		if (cpu_fast[cpu])
+			bpf_cpumask_set_cpu(cpu, mask);
+	}
+	mask = bpf_kptr_xchg(&fast_cpumask, mask);
+	if (mask)
+		bpf_cpumask_release(mask);
+	return 0;
+}
+
+/*
+ * No ops.cpu_online/cpu_offline on purpose: an offline CPU stops calling
+ * ops.dispatch(), so tasks queued on its runqueue but waiting in an LLC queue
+ * could keep it from ever emptying and hang the hotplug (and suspend).
+ * Without the callbacks the kernel unloads the scheduler on hotplug and the
+ * loader reloads it, keeping the learned weights.
+ */
+s32 BPF_STRUCT_OPS_SLEEPABLE(cortex_init)
+{
+	s32 ret;
+	u32 i;
+
+	/* userspace may have loaded weights saved by an earlier run */
+	if (!model.ready)
+		nn_init(&model, (u64)bpf_get_prandom_u32() << 32 |
+				bpf_get_prandom_u32());
+
+	bpf_for(i, 0, nr_llcs) {
+		if (i >= MAX_LLCS)
+			break;
+		ret = scx_bpf_create_dsq(i, -1);
+		if (ret)
+			return ret;
+	}
+	return init_fast_cpumask();
+}
+
+void BPF_STRUCT_OPS(cortex_exit, struct scx_exit_info *ei)
+{
+	UEI_RECORD(uei, ei);
+}
+
+SCX_OPS_DEFINE(cortex_ops,
+	       .select_cpu		= (void *)cortex_select_cpu,
+	       .enqueue			= (void *)cortex_enqueue,
+	       .dispatch		= (void *)cortex_dispatch,
+	       .tick			= (void *)cortex_tick,
+	       .running			= (void *)cortex_running,
+	       .stopping		= (void *)cortex_stopping,
+	       .quiescent		= (void *)cortex_quiescent,
+	       .enable			= (void *)cortex_enable,
+	       .init_task		= (void *)cortex_init_task,
+	       .init			= (void *)cortex_init,
+	       .exit			= (void *)cortex_exit,
+	       .name			= "cortex");
