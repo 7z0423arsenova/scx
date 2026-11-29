@@ -24,20 +24,25 @@
  * as in set-membership adaptive filters and perceptron branch predictors),
  * which keeps the learning cost off the bursts it already predicts, and at
  * most once per train_gap_ns on each CPU. Gradients are summed per CPU and
- * applied to the shared weights every NN_BATCH samples without a lock.
+ * applied to the shared weights every NN_BATCH samples without a lock. A task
+ * the exponential average already predicts within the dead zone, and no worse
+ * than the network, skips the network at most of its wakeups.
  *
  * The prediction also places the task:
  *
- *  - A waking task goes to an idle CPU when there is one. On a machine with
- *    faster and slower CPUs, a task predicted to run long prefers an idle
- *    fast CPU, and one that keeps running on a slow CPU moves up to a fast
- *    one that goes idle. Short tasks take any idle CPU.
+ *  - A synchronous wakeup between two tasks both predicted to be brief, the
+ *    two ends of a request and its response, is queued on the waker's CPU,
+ *    which the waker is about to leave.
+ *  - Otherwise a waking task goes to an idle CPU when there is one. On a
+ *    machine with faster and slower CPUs, a task predicted to run long
+ *    prefers an idle fast CPU, and one that keeps running on a slow CPU
+ *    moves up to a fast one that goes idle. Short tasks take any idle CPU.
  *  - Otherwise it is queued on its LLC's queue in deadline order. A CPU that
- *    runs out of work takes the earliest deadline, or a task that last ran
- *    on it when that one is due within affinity_slack_ns of the earliest, so
- *    CPU hogs stop bouncing between CPUs at every slice.
- *  - A waking task predicted to be much shorter than a running one preempts
- *    it when no CPU is idle.
+ *    runs out of work takes the earliest deadline, or, when that is a CPU
+ *    hog that ran elsewhere, a task due within a slice of it that ran here,
+ *    so CPU hogs stop bouncing between CPUs at every slice.
+ *  - A waking task predicted to be much shorter than the longest-running
+ *    task of its LLC preempts it when no CPU is idle.
  *
  * On CPU hotplug the kernel unloads the scheduler and the loader reloads it,
  * keeping the learned weights.
@@ -65,7 +70,6 @@ enum {
 const volatile u64 slice_max_ns = 5000ULL * 1000;
 const volatile u64 slice_min_ns = 200ULL * 1000;
 const volatile u64 lag_ns = 20000ULL * 1000;
-const volatile u64 affinity_slack_ns = 500ULL * 1000;
 const volatile u64 fast_min_ns = 1000ULL * 1000;
 const volatile u64 handoff_ns = 100ULL * 1000;
 const volatile u64 train_gap_ns = 10ULL * 1000;
@@ -75,6 +79,7 @@ const volatile u32 mode = MODE_LEARN;
 const volatile u32 nr_llcs = 1;
 const volatile bool have_fast;
 const volatile bool no_preempt;
+const volatile bool no_affinity;
 const volatile bool skip_easy = true;
 const volatile u32 cpu_llc[MAX_CPUS];
 const volatile u8 cpu_fast[MAX_CPUS];
@@ -635,19 +640,32 @@ static bool runs_long(const struct task_struct *p)
 
 /*
  * Move the task to run next from @dsq to @cpu: the first one it may take, or,
- * among those due within the affinity slack of it, one that last ran on @cpu,
- * whose cache is still warm here. When the first one runs long, the slack is
- * a whole slice: it is a CPU hog, which loses nothing by waiting for one more
- * slice, and hogs stop trading CPUs at every slice.
+ * when that one is a CPU hog that last ran elsewhere, a task due within a
+ * slice of it that last ran on @cpu, whose cache is still warm here. The hog
+ * loses nothing by waiting for one more slice, and hogs stop trading CPUs at
+ * every slice.
  *
  * With @prev, only tasks that may take the CPU from it count (see give_way()).
  */
 static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 {
 	struct task_struct *p;
-	u64 head = 0, slack = affinity_slack_ns;
+	u64 head = 0;
 	bool found = false;
 	int n = 0;
+
+	/*
+	 * The common case without walking the queue, whose iterator takes the
+	 * queue's lock at every step: the first task may take over, and it is
+	 * either short, which loses nothing to a move, or warm here.
+	 */
+	p = __COMPAT_scx_bpf_dsq_peek(dsq);
+	if (!p)
+		return false;
+	if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+	    (!prev || may_take_over(p, prev, prev_dl)) &&
+	    (no_affinity || scx_bpf_task_cpu(p) == cpu || !runs_long(p)))
+		return scx_bpf_dsq_move_to_local(dsq, 0);
 
 	bpf_for_each(scx_dsq, p, dsq, 0) {
 		if (++n > PEEK_MAX)
@@ -656,7 +674,8 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 		    (prev && !may_take_over(p, prev, prev_dl)))
 			continue;
 		if (!found) {
-			if (!affinity_slack_ns || scx_bpf_task_cpu(p) == cpu) {
+			if (no_affinity || scx_bpf_task_cpu(p) == cpu ||
+			    !runs_long(p)) {
 				if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
 						     SCX_DSQ_LOCAL, 0))
 					return true;
@@ -664,11 +683,9 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 			}
 			found = true;
 			head = p->scx.dsq_vtime;
-			if (runs_long(p))
-				slack = slice_max_ns;
 			continue;
 		}
-		if (time_after(p->scx.dsq_vtime, head + slack))
+		if (time_after(p->scx.dsq_vtime, head + slice_max_ns))
 			break;
 		if (scx_bpf_task_cpu(p) == cpu &&
 		    scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0)) {

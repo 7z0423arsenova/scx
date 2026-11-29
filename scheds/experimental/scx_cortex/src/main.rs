@@ -91,10 +91,10 @@ struct Opts {
     #[clap(short = 'l', long, default_value = "20000")]
     lag_us: u64,
 
-    /// A CPU that runs out of work takes a task that last ran on it over the earliest deadline
-    /// when that one is due within this many microseconds of it. 0 disables.
-    #[clap(short = 'a', long, default_value = "500")]
-    affinity_slack_us: u64,
+    /// Do not let a task whose cache is warm on a CPU run there ahead of a CPU hog that ran
+    /// elsewhere, due up to a slice earlier.
+    #[clap(long)]
+    no_affinity: bool,
 
     /// Tasks predicted to run at least this many microseconds between sleeps prefer the fast
     /// CPUs, on machines with faster and slower CPUs.
@@ -357,7 +357,7 @@ impl<'a> Scheduler<'a> {
         rodata.slice_max_ns = opts.slice_max_us * 1000;
         rodata.slice_min_ns = opts.slice_min_us.min(opts.slice_max_us) * 1000;
         rodata.lag_ns = opts.lag_us * 1000;
-        rodata.affinity_slack_ns = opts.affinity_slack_us * 1000;
+        rodata.no_affinity = opts.no_affinity;
         rodata.fast_min_ns = opts.fast_min_us * 1000;
         rodata.handoff_ns = opts.handoff_us * 1000;
         rodata.train_gap_ns = opts.train_gap_us * 1000;
