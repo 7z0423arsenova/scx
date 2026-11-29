@@ -273,16 +273,15 @@ __noinline int cortex_nn_learn(struct nn_cache *c, struct nn_grad *g,
 }
 
 /*
- * Skip the network for a task the exponential average already predicts within
- * the dead zone, and at least as well as the network: it has nothing to gain
- * from it. 1 in 8 of its wakeups still run it, so the network's track record
- * for the task stays current.
+ * Skip the network for a task the exponential average has lately predicted at
+ * least as well: the tournament would act on the average anyway. 1 in 8 of its
+ * wakeups still run the network, so its track record for the task stays
+ * current and the task switches back once the network does better.
  */
 static bool skip_network(const struct nn_hist *hs)
 {
 	return mode != MODE_EWMA && skip_easy && hs->nr >= 4 &&
-	       hs->err_ewma <= train_margin && hs->err_ewma <= hs->err_nn &&
-	       (bpf_get_prandom_u32() & 7);
+	       hs->err_ewma <= hs->err_nn && (bpf_get_prandom_u32() & 7);
 }
 
 static void predict(struct task_struct *p, struct task_ctx *t,

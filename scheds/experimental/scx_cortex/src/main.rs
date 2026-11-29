@@ -129,8 +129,8 @@ struct Opts {
     #[clap(long, default_value = "1.41")]
     dead_zone: f64,
 
-    /// Run the network for every task, also those the exponential average already predicts
-    /// within the dead zone and at least as well.
+    /// Run the network at every wakeup, also for tasks the exponential average has lately
+    /// predicted at least as well.
     #[clap(long)]
     no_skip: bool,
 
