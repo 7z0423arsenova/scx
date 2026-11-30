@@ -19,6 +19,17 @@
  * a later deadline and a longer slice, so a wrong prediction costs at most
  * what the burst has already shown, and claiming to be short doesn't pay.
  *
+ * The clock is EEVDF's: each LLC keeps the weighted average vruntime V of
+ * its runnable tasks, only a task with vruntime <= V (an eligible one) may
+ * take a CPU from another, the request in the deadline is capped at a slice,
+ * and a task keeps its lag V - vruntime, bounded, across a sleep. In a
+ * model of these rules on one CPU, whatever the network predicts, no task's
+ * lag leaves a bound set by the slice and the sleeper lag, for any choice
+ * among the eligible tasks: a wrong prediction can reorder tasks but not
+ * starve one. The code departs from the model where it places a task without
+ * the queue (handoff, sync wakeups, per-CPU kthreads), where none of the
+ * first queued tasks is eligible, and in sharing one V among an LLC's CPUs.
+ *
  * When the burst ends, its length is the training label. The network is
  * trained only on the bursts it got wrong by more than a margin (a dead zone,
  * as in set-membership adaptive filters and perceptron branch predictors),
@@ -89,7 +100,25 @@ struct nn_model model;
 struct cortex_sample samples[NR_SAMPLES];
 u64 sample_seq;
 
-static u64 vtime_now;
+/*
+ * The runnable tasks of an LLC, as fair.c keeps a runqueue's: the sum of
+ * w * (v - base) and the sum of w, so that V = base + wv / w. Every join,
+ * leave and charge adds exact amounts under the lock, so nothing drifts;
+ * base follows V to keep the products small.
+ */
+struct pack {
+	struct bpf_spin_lock lock;
+	u64 base;
+	s64 wv;
+	u64 w;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_LLCS);
+	__type(key, u32);
+	__type(value, struct pack);
+} packs SEC(".maps");
 
 private(CORTEX) struct bpf_cpumask __kptr *fast_cpumask;
 
@@ -105,6 +134,11 @@ struct task_ctx {
 	u64 burst_ns;		/* CPU time since it woke (or since the last cut) */
 	u64 pred_ns;		/* predicted length of the current burst */
 	s32 promote;		/* fast CPU to move to + 1, or 0 */
+	s64 lag;		/* V - vruntime it left its pack with */
+	u64 left_ref;		/* V of that pack when it left */
+	u32 left_pack;		/* LLC of that pack + 1, or 0 */
+	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
+	u32 pw;			/* weight it joined the pack with */
 	u8 need_pred;		/* predict before it is queued again */
 	u8 has_pred;		/* c holds a prediction waiting for its label: PRED_* */
 };
@@ -219,7 +253,11 @@ static u64 task_slice(const struct task_ctx *t)
 
 static u64 task_deadline(const struct task_struct *p, const struct task_ctx *t)
 {
-	return t->vruntime + scale_by_task_weight_inverse(p, task_req(t));
+	u64 req = task_req(t);
+
+	if (req > slice_max_ns)
+		req = slice_max_ns;
+	return t->vruntime + scale_by_task_weight_inverse(p, req);
 }
 
 /* Tasks that want the fast CPUs: those that run long between sleeps. */
@@ -403,14 +441,166 @@ static void finish_burst(struct task_struct *p, struct task_ctx *t, u64 burst,
 	nn_hist_push(&t->hist, target);
 }
 
+static struct pack *pack_of(u32 llc)
+{
+	return bpf_map_lookup_elem(&packs, &llc);
+}
+
+/* @v / @d, truncated toward zero; 0 for @d == 0 */
+static __always_inline s64 sdiv(s64 v, u64 d)
+{
+	if (!d)
+		return 0;
+	return v < 0 ? -(s64)((u64)-v / d) : (s64)((u64)v / d);
+}
+
+/* keep a vruntime distance small enough to multiply by a sum of weights */
+#define VDIST_MAX		(1LL << 36)
+
+static __always_inline s64 vclamp(s64 v, s64 lim)
+{
+	return v < -lim ? -lim : v > lim ? lim : v;
+}
+
+/* the largest lag a task of weight @w keeps across a sleep, in vruntime */
+static s64 lag_limit(u32 w)
+{
+	return (s64)(lag_ns * NICE0_WEIGHT / (w ? w : 1));
+}
+
+/* V of @k; call with its lock held, or accept a racy value */
+static __always_inline u64 pack_v(const struct pack *k)
+{
+	return k->base + sdiv(k->wv, k->w);
+}
+
+/* move base to V when V has drifted far from it; lock held */
+static __always_inline void pack_rebase(struct pack *k)
+{
+	s64 d = sdiv(k->wv, k->w);
+
+	if (d > VDIST_MAX / 16 || d < -VDIST_MAX / 16) {
+		k->base += d;
+		k->wv -= d * (s64)k->w;
+	}
+}
+
+/*
+ * A task that went to sleep owing CPU time (negative lag) pays it off while
+ * it sleeps, as if it had stayed queued, not eligible, until it was even:
+ * fair.c's DELAY_DEQUEUE and DELAY_ZERO. Queued, it would have seen V move at
+ * w_pack / (w_pack + w) of what V moved without it. The debt never turns
+ * into credit.
+ */
+static __always_inline s64 debt_left(const struct task_ctx *t, u32 llc, u64 v, u64 sum, u32 w)
+{
+	s64 moved;
+
+	if (t->lag >= 0 || t->left_pack != llc + 1)
+		return t->lag;
+	moved = (s64)(v - t->left_ref);
+	if (moved <= 0)
+		return t->lag;
+	if (moved >= -2 * t->lag)	/* paid off, whatever the weights */
+		return 0;
+	moved = sdiv(moved * (s64)sum, sum + w);
+	return moved >= -t->lag ? 0 : t->lag + moved;
+}
+
+/*
+ * @t of weight @w joins the pack of @llc with the lag it left with, less the
+ * debt it paid while asleep: its vruntime is placed so that it has that lag
+ * once V has moved toward it, as place_entity() does. The first member sets
+ * V.
+ */
+static void pack_join(struct task_ctx *t, u32 llc, u32 w)
+{
+	struct pack *k = pack_of(llc);
+	s64 lag;
+	u64 v;
+
+	if (!k)
+		return;
+	if (!w)
+		w = 1;
+	bpf_spin_lock(&k->lock);
+	v = pack_v(k);
+	lag = vclamp(debt_left(t, llc, v, k->w, w), VDIST_MAX);
+	if (k->w)
+		lag = sdiv(lag * (s64)(k->w + w), k->w);
+	t->vruntime = v - lag;
+	k->wv += (s64)w * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
+	k->w += w;
+	pack_rebase(k);
+	bpf_spin_unlock(&k->lock);
+	t->left_pack = 0;
+	t->pack = llc + 1;
+	t->pw = w;
+}
+
+/* @t leaves its pack and keeps its lag, bounded, for the next join. */
+static void pack_leave(struct task_ctx *t)
+{
+	struct pack *k;
+	u64 v;
+
+	if (!t->pack)
+		return;
+	k = pack_of(t->pack - 1);
+	if (!k)
+		return;
+	bpf_spin_lock(&k->lock);
+	v = pack_v(k);
+	k->wv -= (s64)t->pw * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
+	k->w = k->w > t->pw ? k->w - t->pw : 0;
+	if (!k->w)
+		k->wv = 0;
+	pack_rebase(k);
+	bpf_spin_unlock(&k->lock);
+	t->lag = vclamp((s64)(v - t->vruntime), lag_limit(t->pw));
+	t->left_ref = v;
+	t->left_pack = t->pack;
+	t->pack = 0;
+}
+
+/* @t of its pack ran @dv more vruntime */
+static void pack_charge(struct task_ctx *t, u64 dv)
+{
+	struct pack *k = pack_of(t->pack - 1);
+
+	if (!k)
+		return;
+	bpf_spin_lock(&k->lock);
+	k->wv += (s64)t->pw * (s64)dv;
+	pack_rebase(k);
+	bpf_spin_unlock(&k->lock);
+}
+
+/* v <= V, as fair.c's vruntime_eligible(): (v - base) * w <= wv */
+static bool task_eligible(const struct task_ctx *t)
+{
+	struct pack *k;
+
+	if (!t->pack)
+		return true;
+	k = pack_of(t->pack - 1);
+	if (!k)
+		return true;
+	return vclamp((s64)(t->vruntime - READ_ONCE(k->base)), VDIST_MAX) *
+	       (s64)READ_ONCE(k->w) <= READ_ONCE(k->wv);
+}
+
 /* Charge the CPU time @p used since run_at; cut bursts at NN_CAP_NS. */
 static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 {
-	u64 ran = time_before(t->run_at, now) ? now - t->run_at : 0;
+	u64 ran = time_before(t->run_at, now) ? now - t->run_at : 0, dv;
 
 	t->run_at = now;
 	t->burst_ns += ran;
-	t->vruntime += scale_by_task_weight_inverse(p, ran);
+	dv = scale_by_task_weight_inverse(p, ran);
+	t->vruntime += dv;
+	if (t->pack && dv)
+		pack_charge(t, dv);
 
 	if (t->burst_ns >= NN_CAP_NS) {
 		finish_burst(p, t, NN_CAP_NS, now);
@@ -566,7 +756,7 @@ static s32 find_victim(struct task_struct *p, struct task_ctx *t, u64 deadline)
 	bool best_own = false, here;
 	struct cpu_run *r;
 
-	if (no_preempt || start < 0 || !nr)
+	if (no_preempt || start < 0 || !nr || !task_eligible(t))
 		return -1;
 	own = llc_of(start);
 	bpf_for(i, 0, PREEMPT_SCAN) {
@@ -596,6 +786,7 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	struct task_ctx *t = tctx_get(p);
 	s32 cpu = scx_bpf_task_cpu(p), dst, victim;
 	u64 slice, deadline, now;
+	u32 dst_llc;
 
 	if (!t) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_max_ns, enq_flags);
@@ -643,8 +834,6 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 	}
 
-	if (time_before(t->vruntime, vtime_now - lag_ns))
-		t->vruntime = vtime_now - lag_ns;
 	deadline = task_deadline(p, t);
 
 	/*
@@ -656,8 +845,13 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	dst = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
 	if (dst < 0 && (enq_flags & SCX_ENQ_WAKEUP))
 		victim = find_victim(p, t, deadline);
-	scx_bpf_dsq_insert_vtime(p, llc_of(dst >= 0 ? dst : victim >= 0 ? victim : cpu),
-				 slice, deadline, enq_flags);
+	dst_llc = llc_of(dst >= 0 ? dst : victim >= 0 ? victim : cpu);
+	if (t->pack && t->pack - 1 != dst_llc) {
+		pack_leave(t);
+		pack_join(t, dst_llc, p->scx.weight);
+		deadline = task_deadline(p, t);
+	}
+	scx_bpf_dsq_insert_vtime(p, dst_llc, slice, deadline, enq_flags);
 	STAT_INC(nr_queued);
 	if (dst >= 0) {
 		scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
@@ -667,12 +861,20 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	}
 }
 
-/* May @p take the CPU from @prev, whose slice ended? See give_way(). */
+/*
+ * May @p take the CPU from @prev, whose slice ended (or, with no @prev, from
+ * nothing)? As in EEVDF: @p must be eligible, and earlier than @prev unless
+ * @prev is no longer eligible itself. See give_way().
+ */
 static bool may_take_over(const struct task_struct *p,
-			  const struct task_struct *prev, u64 prev_dl)
+			  const struct task_struct *prev, u64 prev_dl,
+			  bool prev_elig)
 {
-	return p->scx.weight >= NICE0_WEIGHT || p->scx.weight >= prev->scx.weight ||
-	       time_before(p->scx.dsq_vtime, prev_dl);
+	struct task_ctx *t = tctx_get(p);
+
+	if (t && !task_eligible(t))
+		return false;
+	return !prev || !prev_elig || time_before(p->scx.dsq_vtime, prev_dl);
 }
 
 /* Does @p use whole slices? */
@@ -692,7 +894,8 @@ static bool runs_long(const struct task_struct *p)
  *
  * With @prev, only tasks that may take the CPU from it count (see give_way()).
  */
-static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
+static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl,
+		 bool prev_elig)
 {
 	struct task_struct *p;
 	u64 head = 0;
@@ -708,7 +911,7 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 	if (!p)
 		return false;
 	if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
-	    (!prev || may_take_over(p, prev, prev_dl)) &&
+	    may_take_over(p, prev, prev_dl, prev_elig) &&
 	    (no_affinity || scx_bpf_task_cpu(p) == cpu || !runs_long(p)))
 		return scx_bpf_dsq_move_to_local(dsq, 0);
 
@@ -716,7 +919,7 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 		if (++n > PEEK_MAX)
 			break;
 		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
-		    (prev && !may_take_over(p, prev, prev_dl)))
+		    !may_take_over(p, prev, prev_dl, prev_elig))
 			continue;
 		if (!found) {
 			if (no_affinity || scx_bpf_task_cpu(p) == cpu ||
@@ -738,48 +941,40 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl)
 			return true;
 		}
 	}
-	if (!found) {
-		/* past PEEK_MAX queued tasks, the first one may take over */
-		if (!prev || n > PEEK_MAX)
-			return scx_bpf_dsq_move_to_local(dsq, 0);
-		return false;
-	}
+	if (!found)
+		goto fallback;
 
 	n = 0;
 	bpf_for_each(scx_dsq, p, dsq, 0) {
 		if (++n > PEEK_MAX)
 			break;
 		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
-		    (prev && !may_take_over(p, prev, prev_dl)))
+		    !may_take_over(p, prev, prev_dl, prev_elig))
 			continue;
 		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL, 0))
 			return true;
 	}
+fallback:
+	/*
+	 * No eligible task among the first PEEK_MAX that may take over. An
+	 * idle CPU runs the first one rather than idle, and so does a CPU whose
+	 * @prev is no longer eligible: only an eligible task may start another
+	 * slice, or the lag bound is gone.
+	 */
+	if (!prev || !prev_elig)
+		return scx_bpf_dsq_move_to_local(dsq, 0);
 	return false;
 }
 
 /*
  * @prev used up its slice but still wants to run. Move a queued task that may
- * take over from it to @cpu (see take()), and say whether there was one.
- *
- * Any task of nice 0 or below may, as may any task of at least @prev's weight:
- * every wait stays within a slice, whatever priority a CPU hog runs at. A
- * background task (nice above 0) of lower weight may only once it is due
- * before @prev, as in EEVDF, so it gets about its weight's share of the CPU
- * instead of an equal turn.
+ * take over from it to @cpu (see take() and may_take_over()), and say whether
+ * there was one.
  */
 static bool give_way(s32 cpu, struct task_struct *prev, struct task_ctx *t)
 {
-	u64 floor = vtime_now - lag_ns, deadline;
-
-	/*
-	 * @prev's deadline as if it were requeued: a task woken straight onto
-	 * an idle CPU skipped enqueue(), and must not keep the CPU from
-	 * background tasks on credit from a long sleep.
-	 */
-	deadline = (time_before(t->vruntime, floor) ? floor : t->vruntime) +
-		   scale_by_task_weight_inverse(prev, task_req(t));
-	return take(cpu, llc_of(cpu), prev, deadline);
+	return take(cpu, llc_of(cpu), prev, task_deadline(prev, t),
+		    task_eligible(t));
 }
 
 /*
@@ -804,7 +999,7 @@ static bool take_remote(s32 cpu, struct task_struct *prev, u64 prev_dl)
 		if (i == own)
 			continue;
 		h = __COMPAT_scx_bpf_dsq_peek(i);
-		if (!h ||
+		if (!h || !may_take_over(h, NULL, 0, false) ||
 		    (own_head && !time_before(h->scx.dsq_vtime + slice_max_ns,
 					      own_head->scx.dsq_vtime)) ||
 		    (prev && !time_before(h->scx.dsq_vtime, prev_dl)) ||
@@ -854,7 +1049,8 @@ void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
 			account(prev, t, scx_bpf_now());
 	}
 	if (!t) {
-		if (!take_remote(cpu, NULL, 0) && !take(cpu, llc_of(cpu), NULL, 0))
+		if (!take_remote(cpu, NULL, 0) &&
+		    !take(cpu, llc_of(cpu), NULL, 0, false))
 			steal(cpu);
 		return;
 	}
@@ -910,12 +1106,17 @@ void BPF_STRUCT_OPS(cortex_running, struct task_struct *p)
 {
 	struct task_ctx *t = tctx_get(p);
 	struct cpu_run *r;
+	s32 cpu;
 
 	if (!t)
 		return;
 	t->run_at = scx_bpf_now();
-	if (time_before(vtime_now, t->vruntime))
-		vtime_now = t->vruntime;
+	/* stolen by, or moved to, another LLC: join that one's pack */
+	cpu = scx_bpf_task_cpu(p);
+	if (t->pack != llc_of(cpu) + 1) {
+		pack_leave(t);
+		pack_join(t, llc_of(cpu), p->scx.weight);
+	}
 
 	r = cpu_run_get();
 	if (r) {
@@ -942,15 +1143,27 @@ void BPF_STRUCT_OPS(cortex_stopping, struct task_struct *p, bool runnable)
 		r->req = 0;
 }
 
+/* Runnable again: join the pack of the LLC it is placed in. */
+void BPF_STRUCT_OPS(cortex_runnable, struct task_struct *p, u64 enq_flags)
+{
+	struct task_ctx *t = tctx_get(p);
+
+	if (!t)
+		return;
+	pack_leave(t);
+	pack_join(t, llc_of(scx_bpf_task_cpu(p)), p->scx.weight);
+}
+
 void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
 {
 	struct task_ctx *t;
 	u64 now;
 
-	if (!(deq_flags & SCX_DEQ_SLEEP))
-		return;
 	t = tctx_get(p);
 	if (!t)
+		return;
+	pack_leave(t);
+	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
 
 	/* the burst is over: this is the label its prediction waited for */
@@ -969,7 +1182,9 @@ void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
 
 	if (!t)
 		return;
-	t->vruntime = vtime_now;
+	t->lag = 0;
+	t->pack = 0;
+	t->left_pack = 0;
 	t->sleep_at = scx_bpf_now();
 	t->need_pred = 1;
 }
@@ -1061,6 +1276,7 @@ SCX_OPS_DEFINE(cortex_ops,
 	       .enqueue			= (void *)cortex_enqueue,
 	       .dispatch		= (void *)cortex_dispatch,
 	       .tick			= (void *)cortex_tick,
+	       .runnable		= (void *)cortex_runnable,
 	       .running			= (void *)cortex_running,
 	       .stopping		= (void *)cortex_stopping,
 	       .quiescent		= (void *)cortex_quiescent,
