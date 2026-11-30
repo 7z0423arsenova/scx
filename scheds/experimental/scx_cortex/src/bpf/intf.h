@@ -42,6 +42,12 @@ enum cortex_mode {
 #define NN_HID		8
 #endif
 
+/* The shape as userspace sees it, also when NN_HID comes from the command line. */
+enum nn_shape {
+	NN_SHAPE_IN = NN_IN,
+	NN_SHAPE_HID = NN_HID,
+};
+
 struct nn_model {
 	s32 w1[NN_HID][NN_IN];	/* input -> hidden, Q24 */
 	s32 w2[NN_HID];		/* hidden -> output, Q24 */

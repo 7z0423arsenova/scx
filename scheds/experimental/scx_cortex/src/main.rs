@@ -189,7 +189,7 @@ fn set_model(m: &mut types::nn_model, bytes: &[u8]) -> bool {
 
 fn header() -> Vec<u8> {
     let mut h = MODEL_MAGIC.to_vec();
-    for v in [MODEL_VERSION, NN_IN, NN_HID] {
+    for v in [MODEL_VERSION, nn_shape_NN_SHAPE_IN, nn_shape_NN_SHAPE_HID] {
         h.extend_from_slice(&v.to_ne_bytes());
     }
     h
@@ -224,7 +224,7 @@ fn save_weights(path: &Path, model: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const FEATURES: [&str; NN_IN as usize] = [
+const FEATURES: [&str; nn_shape_NN_SHAPE_IN as usize] = [
     "bias",
     "last",
     "prev",
@@ -241,10 +241,10 @@ const FEATURES: [&str; NN_IN as usize] = [
 
 /// How much each input moves the output: |w0| plus |w2| . |w1| through the hidden layer.
 fn importance(m: &types::nn_model) -> String {
-    let mut imp = [0f64; NN_IN as usize];
+    let mut imp = [0f64; nn_shape_NN_SHAPE_IN as usize];
     for (i, v) in imp.iter_mut().enumerate() {
         *v = (m.w0[i] as f64).abs();
-        for j in 0..NN_HID as usize {
+        for j in 0..nn_shape_NN_SHAPE_HID as usize {
             *v += (m.w2[j] as f64).abs() * (m.w1[j][i] as f64).abs() / (1 << 24) as f64;
         }
     }
