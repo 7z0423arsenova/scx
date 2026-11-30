@@ -260,16 +260,29 @@ __noinline int cortex_nn_predict(struct nn_hist *hs, struct nn_cache *c,
 	return nn_pick(hs, c);
 }
 
-/* Add the gradient for @target to @g; apply the batch when full. */
+/*
+ * Add the gradient for @target to @g; apply the batch when full. A new model
+ * learns at 4x the rate for its first 4096 updates and at 2x for the next
+ * 12288, a step size schedule that gets it past the textbook predictor in its
+ * first seconds and then lets it settle.
+ */
 __noinline int cortex_nn_learn(struct nn_cache *c, struct nn_grad *g,
 			       int target)
 {
+	u32 age = model.age, shift = lr_shift;
+
 	if (!c || !g)
 		return 0;
 	nn_backward(&model, g, c, target);
 	if (g->n < NN_BATCH)
 		return 0;
-	nn_apply(&model, g, lr_shift);
+	if (age < 4096)
+		shift = shift > 2 ? shift - 2 : 1;
+	else if (age < 16384)
+		shift = shift > 1 ? shift - 1 : 1;
+	nn_apply(&model, g, shift);
+	if (age < 16384)
+		model.age = age + 1;
 	return 1;
 }
 

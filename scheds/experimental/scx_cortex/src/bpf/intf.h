@@ -53,7 +53,7 @@ struct nn_model {
 	s32 w2[NN_HID];		/* hidden -> output, Q24 */
 	s32 w0[NN_IN];		/* input -> output (the linear path), Q24 */
 	u32 ready;		/* set once initialized or loaded */
-	u32 pad;
+	u32 age;		/* weight updates so far, saturating */
 };
 
 /* Per-CPU counters, summed by userspace. Errors are |z| sums in Q16. */
