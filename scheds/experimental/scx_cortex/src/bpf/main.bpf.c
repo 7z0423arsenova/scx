@@ -719,13 +719,18 @@ static s32 pick_idle(struct task_struct *p, struct task_ctx *t, s32 prev_cpu,
 	struct bpf_cpumask *fast;
 	s32 cpu;
 
-	if (wants_fast(p, t)) {
+	/*
+	 * An idle fast CPU first, for any task: a short one that keeps waking
+	 * on the slow CPU it last ran on (and its partners, handed off to it)
+	 * would never leave it.
+	 */
+	if (have_fast && p->nr_cpus_allowed > 1) {
 		fast = fast_cpumask;
 		if (fast) {
 			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
 						     cast_mask(fast), 0);
 			if (cpu >= 0) {
-				if (s)
+				if (s && wants_fast(p, t))
 					s->nr_fast++;
 				return cpu;
 			}
@@ -758,6 +763,9 @@ static bool handoff(struct task_struct *p, struct task_ctx *t, u64 wake_flags,
 	    w->burst_ns + (now - w->run_at) > handoff_ns)
 		return false;
 	cpu = bpf_get_smp_processor_id();
+	/* not onto a slow CPU: a pair handed off there would stay there */
+	if (have_fast && !is_fast(cpu))
+		return false;
 	return bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	       !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
 }
