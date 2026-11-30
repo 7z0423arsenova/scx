@@ -134,6 +134,12 @@ struct Opts {
     #[clap(long)]
     no_skip: bool,
 
+    /// Don't raise the weight of tasks that sleep more than they run, which
+    /// lets them run as soon as they wake (they still get no more CPU time
+    /// than they use).
+    #[clap(long)]
+    no_boost: bool,
+
     /// A CPU learns from at most one burst per this many microseconds. 0 learns from all.
     #[clap(short = 'g', long, default_value = "10")]
     train_gap_us: u64,
@@ -370,6 +376,7 @@ impl<'a> Scheduler<'a> {
         };
         rodata.no_preempt = opts.no_preempt;
         rodata.skip_easy = !opts.no_skip;
+        rodata.boost = !opts.no_boost;
         rodata.nr_llcs = llc_ids.len() as u32;
         for (&id, cpu) in topo.all_cpus.iter() {
             rodata.cpu_llc[id] = llc_ids[&cpu.llc_id];
