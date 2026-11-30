@@ -520,45 +520,49 @@ s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
 }
 
 /*
- * No CPU is idle for a waking task: preempt the CPU of its LLC that runs the
- * task predicted to run longest, if that one is predicted to run at least 4x
- * longer than the waking task, has a later deadline and has had a minimal
- * run. The task's own CPU is looked at first and wins a tie.
+ * No CPU is idle for a waking task: find the CPU running the task predicted
+ * to run longest, if that one is predicted to run at least 4x longer than the
+ * waking task, has a later deadline and has had a minimal run. A CPU of the
+ * task's own LLC wins over one of another LLC, and its own CPU, looked at
+ * first, wins a tie.
  */
-static void try_preempt(struct task_struct *p, struct task_ctx *t, u64 deadline)
+static s32 find_victim(struct task_struct *p, struct task_ctx *t, u64 deadline)
 {
 	u64 now = bpf_ktime_get_ns(), req = task_req(t), best_req = 0;
 	u32 nr = scx_bpf_nr_cpu_ids(), own, zero = 0, i;
 	s32 start = scx_bpf_task_cpu(p), cpu, best = -1;
+	bool best_own = false, here;
 	struct cpu_run *r;
 
 	if (no_preempt || start < 0 || !nr)
-		return;
+		return -1;
 	own = llc_of(start);
 	bpf_for(i, 0, PREEMPT_SCAN) {
 		if (i >= nr)
 			break;
 		cpu = (start + i) % nr;
-		if (llc_of(cpu) != own || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+		if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+			continue;
+		here = llc_of(cpu) == own;
+		if (best_own && !here)
 			continue;
 		r = bpf_map_lookup_percpu_elem(&cpu_runs, &zero, cpu);
-		if (!r || r->req <= best_req || req * 4 > r->req ||
-		    !time_before(deadline, r->deadline) ||
+		if (!r || req * 4 > r->req || !time_before(deadline, r->deadline) ||
 		    time_before(now, r->since + slice_min_ns / 2))
+			continue;
+		if (r->req <= best_req && (best_own || !here))
 			continue;
 		best = cpu;
 		best_req = r->req;
+		best_own = here;
 	}
-	if (best < 0)
-		return;
-	scx_bpf_kick_cpu(best, SCX_KICK_PREEMPT);
-	STAT_INC(nr_preempt);
+	return best;
 }
 
 void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	struct task_ctx *t = tctx_get(p);
-	s32 cpu = scx_bpf_task_cpu(p), dst;
+	s32 cpu = scx_bpf_task_cpu(p), dst, victim;
 	u64 slice, deadline, now;
 
 	if (!t) {
@@ -610,15 +614,25 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	if (time_before(t->vruntime, vtime_now - lag_ns))
 		t->vruntime = vtime_now - lag_ns;
 	deadline = task_deadline(p, t);
-	scx_bpf_dsq_insert_vtime(p, llc_of(cpu), slice, deadline, enq_flags);
-	STAT_INC(nr_queued);
 
-	/* don't leave it queued while a CPU it may use sits idle */
+	/*
+	 * Don't leave it queued while a CPU it may use sits idle, and else
+	 * preempt one for a waking task if it may. Either way, queue it in the
+	 * LLC of that CPU, whose queue is the one the CPU looks at first.
+	 */
+	victim = -1;
 	dst = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
-	if (dst >= 0)
+	if (dst < 0 && (enq_flags & SCX_ENQ_WAKEUP))
+		victim = find_victim(p, t, deadline);
+	scx_bpf_dsq_insert_vtime(p, llc_of(dst >= 0 ? dst : victim >= 0 ? victim : cpu),
+				 slice, deadline, enq_flags);
+	STAT_INC(nr_queued);
+	if (dst >= 0) {
 		scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
-	else if (enq_flags & SCX_ENQ_WAKEUP)
-		try_preempt(p, t, deadline);
+	} else if (victim >= 0) {
+		scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
+		STAT_INC(nr_preempt);
+	}
 }
 
 /* May @p take the CPU from @prev, whose slice ended? See give_way(). */
@@ -736,6 +750,44 @@ static bool give_way(s32 cpu, struct task_struct *prev, struct task_ctx *t)
 	return take(cpu, llc_of(cpu), prev, deadline);
 }
 
+/*
+ * With more than one LLC: is a task in another LLC's queue, which @cpu may
+ * run, due more than a slice before the first one in its own queue (and
+ * before @prev_dl, with @prev)? Take the earliest such one. Each LLC's queue is served by
+ * its own CPUs, which balance only by stealing when their queue runs dry; this
+ * keeps a short task from waiting behind the CPU hogs of a busier LLC.
+ */
+static bool take_remote(s32 cpu, struct task_struct *prev, u64 prev_dl)
+{
+	struct task_struct *own_head, *h;
+	u32 own = llc_of(cpu), i, best = MAX_LLCS;
+	u64 best_dl = 0;
+
+	if (nr_llcs <= 1)
+		return false;
+	own_head = __COMPAT_scx_bpf_dsq_peek(own);
+	bpf_for(i, 0, nr_llcs) {
+		if (i >= MAX_LLCS)
+			break;
+		if (i == own)
+			continue;
+		h = __COMPAT_scx_bpf_dsq_peek(i);
+		if (!h ||
+		    (own_head && !time_before(h->scx.dsq_vtime + slice_max_ns,
+					      own_head->scx.dsq_vtime)) ||
+		    (prev && !time_before(h->scx.dsq_vtime, prev_dl)) ||
+		    !bpf_cpumask_test_cpu(cpu, h->cpus_ptr) ||
+		    (best < MAX_LLCS && !time_before(h->scx.dsq_vtime, best_dl)))
+			continue;
+		best = i;
+		best_dl = h->scx.dsq_vtime;
+	}
+	if (best >= MAX_LLCS || !scx_bpf_dsq_move_to_local(best, 0))
+		return false;
+	STAT_INC(nr_steal);
+	return true;
+}
+
 /* This CPU's queue is empty: take from the other LLCs'. */
 static bool steal(s32 cpu)
 {
@@ -770,11 +822,12 @@ void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
 			account(prev, t, scx_bpf_now());
 	}
 	if (!t) {
-		if (!take(cpu, llc_of(cpu), NULL, 0))
+		if (!take_remote(cpu, NULL, 0) && !take(cpu, llc_of(cpu), NULL, 0))
 			steal(cpu);
 		return;
 	}
-	if (give_way(cpu, prev, t))
+	if (take_remote(cpu, prev, task_deadline(prev, t)) ||
+	    give_way(cpu, prev, t))
 		return;
 	/* the tick wants it on a fast CPU: let it go through enqueue() */
 	if (t->promote)
