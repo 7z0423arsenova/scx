@@ -85,6 +85,7 @@ const volatile u32 cpu_llc[MAX_CPUS];
 const volatile u8 cpu_fast[MAX_CPUS];
 
 struct nn_model model;
+
 struct cortex_sample samples[NR_SAMPLES];
 u64 sample_seq;
 
@@ -493,7 +494,7 @@ s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
 			.weight = p->scx.weight,
 			.waker = note_waker(now),
 			.wake_gap = wake_gap(t, now),
-			.sync = !!(wake_flags & SCX_WAKE_SYNC),
+				.sync = !!(wake_flags & SCX_WAKE_SYNC),
 		};
 		predict(p, t, &w);
 	}
@@ -515,6 +516,24 @@ s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
 		if (s)
 			s->nr_direct++;
 		return cpu;
+	}
+
+	/*
+	 * Nothing idle, and a waker that keeps running woke a short task
+	 * synchronously: queue it behind the waker, on the CPU whose cache holds
+	 * what the waker just produced for it. It runs when the waker blocks or
+	 * its slice ends, with whatever more the waker produced by then.
+	 */
+	if ((wake_flags & SCX_WAKE_SYNC) &&
+	    task_req(t) <= handoff_ns) {
+		cpu = bpf_get_smp_processor_id();
+		if (!(bpf_get_current_task_btf()->flags & PF_KTHREAD) &&
+		    bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL)) {
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(t), 0);
+			STAT_INC(nr_handoff);
+			return cpu;
+		}
 	}
 	return prev_cpu;
 }
