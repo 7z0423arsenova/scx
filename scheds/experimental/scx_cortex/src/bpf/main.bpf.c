@@ -1183,6 +1183,21 @@ fallback:
 	 * @prev is no longer eligible: only an eligible task may start another
 	 * slice, or the lag bound is gone.
 	 */
+	if (prev && !prev_elig) {
+		struct task_ctx *pt = tctx_get(prev);
+		struct task_struct *w = __COMPAT_scx_bpf_dsq_peek(WAITQ(dsq));
+
+		/*
+		 * Of @prev and the waiting tasks, none eligible, the one
+		 * furthest behind goes on: @prev, unless a waiting one has less
+		 * vruntime. Taking the first waiting one whatever its vruntime
+		 * gave a nice 19 hog, far ahead of everyone, a slice whenever
+		 * the hog before it was just past V.
+		 */
+		if (pt && pt->pack && w &&
+		    !time_before(w->scx.dsq_vtime, pt->vruntime))
+			return false;
+	}
 	if (!prev || !prev_elig)
 		return scx_bpf_dsq_move_to_local(WAITQ(dsq), 0) ||
 		       scx_bpf_dsq_move_to_local(dsq, 0);
