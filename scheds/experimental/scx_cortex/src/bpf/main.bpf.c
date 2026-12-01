@@ -27,8 +27,10 @@
  * lag leaves a bound set by the slice and the sleeper lag, for any choice
  * among the eligible tasks: a wrong prediction can reorder tasks but not
  * starve one. The code departs from the model where it places a task without
- * the queue (handoff, sync wakeups, per-CPU kthreads), where none of the
- * first queued tasks is eligible, and in sharing one V among an LLC's CPUs.
+ * the queue (per-CPU kthreads, and handoffs and sync wakeups while no one
+ * waits or to an eligible task), where no queued task is eligible (it then
+ * runs the one with the least vruntime), and in sharing one V among an LLC's
+ * CPUs.
  *
  * When the burst ends, its length is the training label. The network is
  * trained only on the bursts it got wrong by more than a margin (a dead zone,
@@ -229,6 +231,19 @@ static u32 llc_of(s32 cpu)
 		return 0;
 	barrier_var(i);
 	return cpu_llc[i & (MAX_CPUS - 1)];
+}
+
+/*
+ * Each LLC has two queues: its own, id @llc, ordered by deadline, and a wait
+ * queue for the tasks that were not eligible when queued, ordered by
+ * vruntime. Kept in one queue, enough ineligible tasks due early filled the
+ * first PEEK_MAX entries, and the eligible ones behind them never ran.
+ */
+#define WAITQ(llc)		((u64)MAX_LLCS + (llc))
+
+static u64 nr_waiting(u32 llc)
+{
+	return scx_bpf_dsq_nr_queued(llc) + scx_bpf_dsq_nr_queued(WAITQ(llc));
 }
 
 static bool is_fast(s32 cpu)
@@ -754,7 +769,7 @@ static bool handoff_ok(struct task_ctx *t, s32 cpu, u64 now)
 
 	if (!r)
 		return false;
-	if (!scx_bpf_dsq_nr_queued(llc_of(cpu))) {
+	if (!nr_waiting(llc_of(cpu))) {
 		r->handoff_at = 0;
 		return true;
 	}
@@ -977,7 +992,11 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 		pack_join(t, dst_llc, p->scx.weight);
 		deadline = task_deadline(p, t);
 	}
-	scx_bpf_dsq_insert_vtime(p, dst_llc, slice, deadline, enq_flags);
+	if (t->pack && !task_eligible(t))
+		scx_bpf_dsq_insert_vtime(p, WAITQ(dst_llc), slice, t->vruntime,
+					 enq_flags);
+	else
+		scx_bpf_dsq_insert_vtime(p, dst_llc, slice, deadline, enq_flags);
 	STAT_INC(nr_queued);
 	if (dst >= 0) {
 		scx_bpf_kick_cpu(dst, SCX_KICK_IDLE);
@@ -1024,6 +1043,27 @@ static bool runs_long(const struct task_struct *p)
  *
  * With @prev, only tasks that may take the CPU from it count (see give_way()).
  */
+static void promote_eligible(u64 dsq)
+{
+	struct task_struct *p;
+	struct task_ctx *t;
+	int n = 0;
+
+	if (!scx_bpf_dsq_nr_queued(WAITQ(dsq)))
+		return;
+	bpf_for_each(scx_dsq, p, WAITQ(dsq), 0) {
+		if (++n > PEEK_MAX)
+			break;
+		t = tctx_get(p);
+		if (t && !task_eligible(t))
+			break;
+		if (t)
+			scx_bpf_dsq_move_set_vtime(BPF_FOR_EACH_ITER,
+						   task_deadline(p, t));
+		scx_bpf_dsq_move_vtime(BPF_FOR_EACH_ITER, p, dsq, 0);
+	}
+}
+
 static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl,
 		 bool prev_elig, u64 prev_req)
 {
@@ -1032,6 +1072,8 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl,
 	bool found = false;
 	int n = 0;
 
+	promote_eligible(dsq);
+
 	/*
 	 * The common case without walking the queue, whose iterator takes the
 	 * queue's lock at every step: the first task may take over, and it is
@@ -1039,7 +1081,7 @@ static bool take(s32 cpu, u64 dsq, struct task_struct *prev, u64 prev_dl,
 	 */
 	p = __COMPAT_scx_bpf_dsq_peek(dsq);
 	if (!p)
-		return false;
+		goto fallback;
 	if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	    may_take_over(p, prev, prev_dl, prev_elig, prev_req) &&
 	    (no_affinity || scx_bpf_task_cpu(p) == cpu || !runs_long(p)))
@@ -1092,7 +1134,8 @@ fallback:
 	 * slice, or the lag bound is gone.
 	 */
 	if (!prev || !prev_elig)
-		return scx_bpf_dsq_move_to_local(dsq, 0);
+		return scx_bpf_dsq_move_to_local(WAITQ(dsq), 0) ||
+		       scx_bpf_dsq_move_to_local(dsq, 0);
 	return false;
 }
 
@@ -1155,7 +1198,8 @@ static bool steal(s32 cpu)
 			break;
 		if (i == own)
 			continue;
-		if (scx_bpf_dsq_move_to_local(i, 0)) {
+		if (scx_bpf_dsq_move_to_local(i, 0) ||
+		    scx_bpf_dsq_move_to_local(WAITQ(i), 0)) {
 			STAT_INC(nr_steal);
 			return true;
 		}
@@ -1403,6 +1447,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cortex_init)
 		if (i >= MAX_LLCS)
 			break;
 		ret = scx_bpf_create_dsq(i, -1);
+		if (!ret)
+			ret = scx_bpf_create_dsq(WAITQ(i), -1);
 		if (ret)
 			return ret;
 	}
