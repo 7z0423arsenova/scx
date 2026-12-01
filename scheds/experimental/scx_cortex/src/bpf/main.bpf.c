@@ -114,6 +114,7 @@ struct pack {
 	u64 base;
 	s64 wv;
 	u64 w;
+	u64 nr;		/* tasks in it */
 };
 
 struct {
@@ -484,8 +485,8 @@ static u32 llc_cpus[MAX_LLCS];
  * its own weight back (see account()). The lag bound holds with these
  * weights as with any.
  */
-static __always_inline u32 eff_weight(u32 w, u64 run, u64 slp, u64 others,
-				      u32 c)
+static __always_inline u32 boost_weight(u32 w, u64 run, u64 slp, u64 others,
+					u32 c)
 {
 	u64 den, want, share;
 
@@ -500,6 +501,35 @@ static __always_inline u32 eff_weight(u32 w, u64 run, u64 slp, u64 others,
 	if (want <= w)
 		return w;
 	return want > (u64)w * BOOST_MAX ? w * BOOST_MAX : (u32)want;
+}
+
+/*
+ * The most weight a task can use among @others on @c CPUs, once they are
+ * more than @c tasks (with fewer, each can have a CPU of its own): the
+ * weight that gives it a whole CPU, others / (c - 1). With more, its share of the
+ * pack's time is more than it can run, V moves at its pace rather than the
+ * others', and they all fall behind V and stop being eligible: one nice -20
+ * hog among eight nice 0 ones on 8 CPUs had nice 19 hogs get as much as
+ * nice 0 ones. (Proportional-share schedulers on many CPUs readjust such
+ * infeasible weights the same way.)
+ */
+static __always_inline u32 feasible_weight(u32 w, u64 others, u64 nr, u32 c)
+{
+	u64 cap;
+
+	if (c < 2 || !others || nr <= c)
+		return w;
+	cap = others / (c - 1);
+	if (!cap)
+		cap = 1;
+	return w > cap ? (u32)cap : w;
+}
+
+static __always_inline u32 eff_weight(u32 w, u64 run, u64 slp, u64 others,
+				      u64 nr, u32 c)
+{
+	return feasible_weight(boost_weight(w, run, slp, others, c), others,
+			       nr, c);
 }
 
 static struct pack *pack_of(u32 llc)
@@ -596,7 +626,7 @@ static void pack_join(struct task_ctx *t, u32 llc, u32 w)
 	bpf_spin_lock(&k->lock);
 	v = pack_v(k);
 	w = eff_weight(w, t->run_now > t->run_avg ? t->run_now : t->run_avg,
-		       t->slp_avg, k->w, c);
+		       t->slp_avg, k->w, k->nr + 1, c);
 	lag = vclamp(debt_left(t, llc, v, k->w, w), VDIST_MAX);
 	/* a lag kept at another weight, as reweight_entity() scales it */
 	if (t->pw && t->pw != w)
@@ -606,6 +636,7 @@ static void pack_join(struct task_ctx *t, u32 llc, u32 w)
 	t->vruntime = v - lag;
 	k->wv += (s64)w * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
 	k->w += w;
+	k->nr++;
 	pack_rebase(k);
 	bpf_spin_unlock(&k->lock);
 	t->left_pack = 0;
@@ -629,6 +660,8 @@ static void pack_leave(struct task_ctx *t)
 	v = pack_v(k);
 	k->wv -= (s64)t->pw * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
 	k->w = k->w > t->pw ? k->w - t->pw : 0;
+	if (k->nr)
+		k->nr--;
 	if (!k->w)
 		k->wv = 0;
 	pack_rebase(k);
@@ -692,13 +725,30 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 	t->vruntime += dv;
 	if (t->pack && dv)
 		pack_charge(t, dv);
-	/* boosted, but now running long: back to its own weight */
+	/*
+	 * Boosted, but now running long: back to its own weight. Or held
+	 * below its own weight to stay feasible (see feasible_weight()), while
+	 * the others' weight has since moved by half or more: join again.
+	 */
 	if (t->pack && t->pw > p->scx.weight &&
 	    t->run_now > 2 * t->run_avg + slice_max_ns) {
 		u32 llc = t->pack - 1;
 
 		pack_leave(t);
 		pack_join(t, llc, p->scx.weight);
+	} else if (t->pack) {
+		u32 llc = t->pack - 1, c = llc_cpus[llc & (MAX_LLCS - 1)];
+		struct pack *k = pack_of(llc);
+		u64 tot = k ? READ_ONCE(k->w) : 0, nr = k ? READ_ONCE(k->nr) : 0;
+		u64 cap = tot > t->pw && c > 1 ? (tot - t->pw) / (c - 1) : 0;
+
+		/* feasible_weight() would now give it twice or half as much */
+		if (cap && ((nr > c && t->pw > 2 * cap) ||
+			    (t->pw < p->scx.weight &&
+			     (nr <= c || cap >= 2 * (u64)t->pw)))) {
+			pack_leave(t);
+			pack_join(t, llc, p->scx.weight);
+		}
 	}
 
 	if (t->burst_ns >= NN_CAP_NS) {
