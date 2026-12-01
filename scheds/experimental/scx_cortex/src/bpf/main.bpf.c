@@ -173,6 +173,7 @@ struct cpu_run {
 	u64 deadline;
 	u64 req;		/* 0 while none of our tasks runs */
 	u64 since;		/* bpf_ktime_get_ns(): other CPUs compare it */
+	u64 handoff_at;		/* first handoff since this CPU last dispatched */
 };
 
 struct {
@@ -740,6 +741,33 @@ static s32 pick_idle(struct task_struct *p, struct task_ctx *t, s32 prev_cpu,
 }
 
 /*
+ * May @t be queued on this CPU's local queue, past its LLC's queue? A task
+ * placed there runs before anything queued in the LLC, whatever its lag, so
+ * pairs that hand off to each other could keep a CPU from the queue for good.
+ * While the queue is empty that costs no one anything. Otherwise only a task
+ * that would be eligible may go there, and only for a slice after the CPU
+ * last looked at the queue (dispatch() starts the count again).
+ */
+static bool handoff_ok(struct task_ctx *t, s32 cpu, u64 now)
+{
+	struct cpu_run *r = cpu_run_get();
+
+	if (!r)
+		return false;
+	if (!scx_bpf_dsq_nr_queued(llc_of(cpu))) {
+		r->handoff_at = 0;
+		return true;
+	}
+	if (t->pack ? !task_eligible(t) : t->lag < 0)
+		return false;
+	if (!r->handoff_at) {
+		r->handoff_at = now;
+		return true;
+	}
+	return now - r->handoff_at <= slice_max_ns;
+}
+
+/*
  * A synchronous wakeup where both the waker and the wakee are predicted to
  * run briefly, like the two ends of a request and its response: queue the
  * wakee on the waker's CPU, which the waker is about to leave. It runs there
@@ -767,7 +795,7 @@ static bool handoff(struct task_struct *p, struct task_ctx *t, u64 wake_flags,
 	if (have_fast && !is_fast(cpu))
 		return false;
 	return bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
-	       !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
+	       !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) && handoff_ok(t, cpu, now);
 }
 
 s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
@@ -823,7 +851,8 @@ s32 BPF_STRUCT_OPS(cortex_select_cpu, struct task_struct *p, s32 prev_cpu,
 		cpu = bpf_get_smp_processor_id();
 		if (!(bpf_get_current_task_btf()->flags & PF_KTHREAD) &&
 		    bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
-		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL)) {
+		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) &&
+		    handoff_ok(t, cpu, now)) {
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(t), 0);
 			STAT_INC(nr_handoff);
 			return cpu;
@@ -1138,6 +1167,11 @@ void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
 {
 	struct task_ctx *t = NULL;
 	struct cpu_run *r;
+
+	/* the local queue ran dry: handoffs may start again (handoff_ok()) */
+	r = cpu_run_get();
+	if (r)
+		r->handoff_at = 0;
 
 	/*
 	 * If prev still wants to run, settle its time first: the kernel won't
