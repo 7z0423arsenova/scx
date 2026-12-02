@@ -150,6 +150,7 @@ struct task_ctx {
 	u64 left_ref;		/* V of that pack when it left */
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
 	u32 forked;		/* created by fork() after we attached */
+	u32 fresh;		/* forked and not run yet */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
 	u32 pw;			/* weight it joined the pack with */
 	s64 pend;		/* w * dv not yet added to its pack */
@@ -291,6 +292,9 @@ static u64 task_deadline(const struct task_struct *p, const struct task_ctx *t)
 {
 	u64 req = task_req(t);
 
+	/* a new task asks for half: fair.c's PLACE_DEADLINE_INITIAL */
+	if (t->fresh)
+		req /= 2;
 	if (t->pack && t->pw)
 		return t->vruntime + req * NICE0_WEIGHT / t->pw;
 	return t->vruntime + scale_by_task_weight_inverse(p, req);
@@ -707,11 +711,18 @@ static void pack_charge(struct task_ctx *t, u64 dv)
 	t->pend = 0;
 }
 
-/* v <= V, as fair.c's vruntime_eligible(): (v - base) * w <= wv */
+/*
+ * v <= V, as fair.c's vruntime_eligible(): (v - base) * w <= wv. A forked
+ * task that hasn't run yet counts as eligible: it was placed at V (less its
+ * debit), and V moving a little before it is queued left it, in crowds of
+ * CPU hogs, behind all of them in the wait queue.
+ */
 static bool task_eligible(const struct task_ctx *t)
 {
 	struct pack *k;
 
+	if (t->fresh)
+		return true;
 	if (!t->pack)
 		return true;
 	k = pack_of(t->pack - 1);
@@ -1364,6 +1375,7 @@ void BPF_STRUCT_OPS(cortex_running, struct task_struct *p)
 	if (!t)
 		return;
 	t->run_at = scx_bpf_now();
+	t->fresh = 0;
 	/* stolen by, or moved to, another LLC: join that one's pack */
 	cpu = scx_bpf_task_cpu(p);
 	if (t->pack != llc_of(cpu) + 1) {
@@ -1443,6 +1455,7 @@ void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
 	if (!t)
 		return;
 	t->lag = t->forked ? -(s64)fork_debit_ns : 0;
+	t->fresh = t->forked;
 	t->pack = 0;
 	t->pend = 0;
 	t->left_pack = 0;

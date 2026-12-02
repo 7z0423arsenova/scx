@@ -114,7 +114,7 @@ struct Opts {
 
     /// A forked task starts owing this many microseconds of nice-0 CPU time, as CFS's
     /// START_DEBIT, so that children that exit right away can't keep a CPU hog waiting for good.
-    #[clap(long, default_value = "100")]
+    #[clap(long, default_value = "2500")]
     fork_debit_us: u64,
 
     /// Do not let a waking task predicted to be much shorter preempt a running one.
