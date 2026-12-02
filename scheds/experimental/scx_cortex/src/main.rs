@@ -112,6 +112,11 @@ struct Opts {
     #[clap(long, default_value = "100")]
     handoff_us: u64,
 
+    /// A forked task starts owing this many microseconds of nice-0 CPU time, as CFS's
+    /// START_DEBIT, so that children that exit right away can't keep a CPU hog waiting for good.
+    #[clap(long, default_value = "100")]
+    fork_debit_us: u64,
+
     /// Do not let a waking task predicted to be much shorter preempt a running one.
     #[clap(long)]
     no_preempt: bool,
@@ -366,6 +371,7 @@ impl<'a> Scheduler<'a> {
         rodata.no_affinity = opts.no_affinity;
         rodata.fast_min_ns = opts.fast_min_us * 1000;
         rodata.handoff_ns = opts.handoff_us * 1000;
+        rodata.fork_debit_ns = opts.fork_debit_us * 1000;
         rodata.train_gap_ns = opts.train_gap_us * 1000;
         rodata.train_margin = factor_z(opts.dead_zone);
         rodata.lr_shift = opts.lr_shift.clamp(1, 24);

@@ -85,6 +85,14 @@ const volatile u64 slice_min_ns = 200ULL * 1000;
 const volatile u64 lag_ns = 20000ULL * 1000;
 const volatile u64 fast_min_ns = 1000ULL * 1000;
 const volatile u64 handoff_ns = 100ULL * 1000;
+/*
+ * The lag a forked task starts with, as nice-0 vruntime owed: CFS's
+ * START_DEBIT. With none, a task that forks children that exit right away
+ * keeps V where it is: what each child ran leaves with it, and a CPU hog
+ * queued behind them is never owed more (a counterexample in
+ * formal/CortexQ.tla, bounded with a debit).
+ */
+const volatile u64 fork_debit_ns;
 const volatile u64 train_gap_ns = 10ULL * 1000;
 const volatile s32 train_margin = NN_ONE / 8;
 const volatile u32 lr_shift = 8;
@@ -141,6 +149,7 @@ struct task_ctx {
 	s64 lag;		/* V - vruntime it left its pack with */
 	u64 left_ref;		/* V of that pack when it left */
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
+	u32 forked;		/* created by fork() after we attached */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
 	u32 pw;			/* weight it joined the pack with */
 	s64 pend;		/* w * dv not yet added to its pack */
@@ -1433,7 +1442,7 @@ void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
 
 	if (!t)
 		return;
-	t->lag = 0;
+	t->lag = t->forked ? -(s64)fork_debit_ns : 0;
 	t->pack = 0;
 	t->pend = 0;
 	t->left_pack = 0;
@@ -1467,6 +1476,7 @@ s32 BPF_STRUCT_OPS(cortex_init_task, struct task_struct *p,
 			t->hist.nr = 0;
 		}
 	}
+	t->forked = args->fork;
 	t->need_pred = 1;
 	return 0;
 }
