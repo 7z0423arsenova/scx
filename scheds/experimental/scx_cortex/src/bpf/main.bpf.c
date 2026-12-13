@@ -151,6 +151,7 @@ struct task_ctx {
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
 	u32 forked;		/* created by fork() after we attached */
 	u32 fresh;		/* forked and not run yet */
+	u32 due;		/* woke owing nothing and not run yet */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
 	u32 pw;			/* weight it joined the pack with */
 	s64 pend;		/* w * dv not yet added to its pack */
@@ -624,7 +625,7 @@ static __always_inline s64 debt_left(const struct task_ctx *t, u32 llc, u64 v, u
  * once V has moved toward it, as place_entity() does. The first member sets
  * V.
  */
-static void pack_join(struct task_ctx *t, u32 llc, u32 w)
+static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 {
 	struct pack *k = pack_of(llc);
 	s64 lag;
@@ -632,7 +633,7 @@ static void pack_join(struct task_ctx *t, u32 llc, u32 w)
 	u32 c;
 
 	if (!k)
-		return;
+		return false;
 	if (!w)
 		w = 1;
 	c = llc_cpus[llc & (MAX_LLCS - 1)];
@@ -655,6 +656,7 @@ static void pack_join(struct task_ctx *t, u32 llc, u32 w)
 	t->left_pack = 0;
 	t->pack = llc + 1;
 	t->pw = w;
+	return lag >= 0;
 }
 
 /* @t leaves its pack and keeps its lag, bounded, for the next join. */
@@ -715,13 +717,15 @@ static void pack_charge(struct task_ctx *t, u64 dv)
  * v <= V, as fair.c's vruntime_eligible(): (v - base) * w <= wv. A forked
  * task that hasn't run yet counts as eligible: it was placed at V (less its
  * debit), and V moving a little before it is queued left it, in crowds of
- * CPU hogs, behind all of them in the wait queue.
+ * CPU hogs, behind all of them in the wait queue. So does a task that woke
+ * with no debt, which is placed at V too: fair.c decides under the runqueue
+ * lock, but here other CPUs join and leave between the steps of a wakeup.
  */
 static bool task_eligible(const struct task_ctx *t)
 {
 	struct pack *k;
 
-	if (t->fresh)
+	if (t->fresh || t->due)
 		return true;
 	if (!t->pack)
 		return true;
@@ -1062,6 +1066,26 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 		pack_join(t, dst_llc, p->scx.weight);
 		deadline = task_deadline(p, t);
 	}
+	/*
+	 * Give the preempted CPU to the task that preempts it. Left to
+	 * dispatch(), it went to the earliest deadline in the queue, often a
+	 * CPU hog that had waited long: in a crowd, one such wakeup in four
+	 * waited on. Any eligible task may run next without breaking the lag
+	 * bound. Show the CPU as running this task from now on, so that the
+	 * next waker looks for another one.
+	 */
+	if (victim >= 0 && task_eligible(t)) {
+		u32 zero = 0;
+		struct cpu_run *r = bpf_map_lookup_percpu_elem(&cpu_runs, &zero,
+							       victim);
+
+		if (r)
+			r->req = task_req(t);
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | victim, slice,
+				   enq_flags | SCX_ENQ_PREEMPT);
+		STAT_INC(nr_preempt);
+		return;
+	}
 	if (t->pack && !task_eligible(t))
 		scx_bpf_dsq_insert_vtime(p, WAITQ(dst_llc), slice, t->vruntime,
 					 enq_flags);
@@ -1376,6 +1400,7 @@ void BPF_STRUCT_OPS(cortex_running, struct task_struct *p)
 		return;
 	t->run_at = scx_bpf_now();
 	t->fresh = 0;
+	t->due = 0;
 	/* stolen by, or moved to, another LLC: join that one's pack */
 	cpu = scx_bpf_task_cpu(p);
 	if (t->pack != llc_of(cpu) + 1) {
@@ -1421,7 +1446,8 @@ void BPF_STRUCT_OPS(cortex_runnable, struct task_struct *p, u64 enq_flags)
 		t->slp_avg += ((s64)slp - (s64)t->slp_avg) / 8;
 	}
 	pack_leave(t);
-	pack_join(t, llc_of(scx_bpf_task_cpu(p)), p->scx.weight);
+	t->due = pack_join(t, llc_of(scx_bpf_task_cpu(p)), p->scx.weight) &&
+		 (enq_flags & SCX_ENQ_WAKEUP);
 }
 
 void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
