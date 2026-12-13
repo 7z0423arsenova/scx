@@ -1082,10 +1082,16 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	 * Don't leave it queued while a CPU it may use sits idle, and else
 	 * preempt one for a waking task if it may. Either way, queue it in the
 	 * LLC of that CPU, whose queue is the one the CPU looks at first.
+	 *
+	 * A task that slept for less than the shortest slice may not preempt.
+	 * The ends of a ping-pong sleep for microseconds, and each wakeup threw
+	 * a CPU hog off its CPU for a few more: the hogs got half their share
+	 * and the ping-pong itself went slower than without.
 	 */
 	victim = -1;
 	dst = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
-	if (dst < 0 && (enq_flags & SCX_ENQ_WAKEUP))
+	if (dst < 0 && (enq_flags & SCX_ENQ_WAKEUP) &&
+	    slept_ns(t, now) >= slice_min_ns)
 		victim = find_victim(p, t, deadline);
 	dst_llc = llc_of(dst >= 0 ? dst : victim >= 0 ? victim : cpu);
 	if (t->pack && t->pack - 1 != dst_llc) {
@@ -1170,7 +1176,15 @@ static void promote_eligible(u64 dsq)
 	struct task_ctx *t;
 	int n = 0;
 
-	if (!scx_bpf_dsq_nr_queued(WAITQ(dsq)))
+	/*
+	 * Ordered by vruntime: if the first one isn't eligible, none is, and
+	 * a look at it takes no lock, unlike the iterator.
+	 */
+	p = __COMPAT_scx_bpf_dsq_peek(WAITQ(dsq));
+	if (!p)
+		return;
+	t = tctx_get(p);
+	if (t && !task_eligible(t))
 		return;
 	bpf_for_each(scx_dsq, p, WAITQ(dsq), 0) {
 		if (++n > PEEK_MAX)
