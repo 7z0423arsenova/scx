@@ -123,6 +123,7 @@ struct pack {
 	s64 wv;
 	u64 w;
 	u64 nr;		/* tasks in it */
+	u64 dem;	/* sum of their boost_share(), in 1/1024 of a CPU */
 };
 
 struct {
@@ -154,6 +155,7 @@ struct task_ctx {
 	u32 due;		/* woke owing nothing and not run yet */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
 	u32 pw;			/* weight it joined the pack with */
+	u32 dem;		/* boost_share() it joined the pack with */
 	s64 pend;		/* w * dv not yet added to its pack */
 	u64 run_now;		/* CPU time since it woke */
 	u64 run_avg;		/* average CPU time between sleeps */
@@ -499,6 +501,17 @@ static u32 llc_cpus[MAX_LLCS];
  * its own weight back (see account()). The lag bound holds with these
  * weights as with any.
  */
+/*
+ * The CPU time a boost is to give a task that runs @run between sleeps of
+ * @slp, min(1, 4d) of a CPU in 1/1024; 0 for one that gets no boost.
+ */
+static __always_inline u32 boost_share(u64 run, u64 slp)
+{
+	if (!boost || !slp || 2 * run > run + slp)
+		return 0;
+	return 4 * run < run + slp ? 4096 * run / (run + slp) : 1024;
+}
+
 static __always_inline u32 boost_weight(u32 w, u64 run, u64 slp, u64 others,
 					u32 c)
 {
@@ -630,17 +643,28 @@ static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 	struct pack *k = pack_of(llc);
 	s64 lag;
 	u64 v;
-	u32 c;
+	u32 c, dem;
+	u64 run, slp = t->slp_avg;
 
 	if (!k)
 		return false;
 	if (!w)
 		w = 1;
 	c = llc_cpus[llc & (MAX_LLCS - 1)];
+	run = t->run_now > t->run_avg ? t->run_now : t->run_avg;
+	dem = boost_share(run, slp);
 	bpf_spin_lock(&k->lock);
 	v = pack_v(k);
-	w = eff_weight(w, t->run_now > t->run_avg ? t->run_now : t->run_avg,
-		       t->slp_avg, k->w, k->nr + 1, c);
+	/*
+	 * Boosts can serve a few sleepers, not a crowd of them. A hackbench
+	 * thread sleeps briefly, waits long in the queue and looks as if it
+	 * wanted half a CPU; hundreds of them boosted all ran at every wakeup
+	 * and switched five times as often. Once the runnable sleepers ask
+	 * for more than half the CPUs together, none of them gets a boost.
+	 */
+	if (k->dem + dem > c * 512)
+		slp = 0;
+	w = eff_weight(w, run, slp, k->w, k->nr + 1, c);
 	lag = vclamp(debt_left(t, llc, v, k->w, w), VDIST_MAX);
 	/* a lag kept at another weight, as reweight_entity() scales it */
 	if (t->pw && t->pw != w)
@@ -650,12 +674,14 @@ static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 	t->vruntime = v - lag;
 	k->wv += (s64)w * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
 	k->w += w;
+	k->dem += dem;
 	k->nr++;
 	pack_rebase(k);
 	bpf_spin_unlock(&k->lock);
 	t->left_pack = 0;
 	t->pack = llc + 1;
 	t->pw = w;
+	t->dem = dem;
 	return lag >= 0;
 }
 
@@ -675,6 +701,7 @@ static void pack_leave(struct task_ctx *t)
 	v = pack_v(k);
 	k->wv -= (s64)t->pw * vclamp((s64)(t->vruntime - k->base), VDIST_MAX);
 	k->w = k->w > t->pw ? k->w - t->pw : 0;
+	k->dem = k->dem > t->dem ? k->dem - t->dem : 0;
 	if (k->nr)
 		k->nr--;
 	if (!k->w)
