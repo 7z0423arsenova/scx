@@ -89,8 +89,11 @@ const volatile u64 handoff_ns = 100ULL * 1000;
  * The lag a forked task starts with, as nice-0 vruntime owed: CFS's
  * START_DEBIT. With none, a task that forks children that exit right away
  * keeps V where it is: what each child ran leaves with it, and a CPU hog
- * queued behind them is never owed more (a counterexample in
- * formal/CortexQ.tla, bounded with a debit).
+ * queued behind them is never owed more. The debit puts a child's deadline
+ * behind those of hogs that have waited. Only a debit as long as a hog's
+ * request would put every child behind one of them, and that costs tools
+ * forked now and then too much latency. With less, what holds a storm back is
+ * that the task that forks pays for its own time.
  */
 const volatile u64 fork_debit_ns;
 const volatile u64 train_gap_ns = 10ULL * 1000;

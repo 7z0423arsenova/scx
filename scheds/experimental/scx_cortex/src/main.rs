@@ -113,7 +113,8 @@ struct Opts {
     handoff_us: u64,
 
     /// A forked task starts owing this many microseconds of nice-0 CPU time, as CFS's
-    /// START_DEBIT, so that children that exit right away can't keep a CPU hog waiting for good.
+    /// START_DEBIT: more leaves CPU hogs more CPU time next to a fork storm, but makes a tool
+    /// that doesn't finish the first time it runs wait longer.
     #[clap(long, default_value = "1000")]
     fork_debit_us: u64,
 
