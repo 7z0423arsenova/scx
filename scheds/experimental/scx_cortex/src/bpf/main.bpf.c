@@ -308,6 +308,13 @@ static u64 task_deadline(const struct task_struct *p, const struct task_ctx *t)
 {
 	u64 req = task_req(t);
 
+	/*
+	 * Until it has used its fork debit, a new task asks for the rest of it
+	 * at most: it has no history of its own yet, and a tool taken for a CPU
+	 * hog waited 30 ms behind the others to run for 0.3.
+	 */
+	if (t->prepaid && t->life < fork_debit_ns && req > fork_debit_ns - t->life)
+		req = fork_debit_ns - t->life;
 	/* a new task asks for half: fair.c's PLACE_DEADLINE_INITIAL */
 	if (t->fresh)
 		req /= 2;
