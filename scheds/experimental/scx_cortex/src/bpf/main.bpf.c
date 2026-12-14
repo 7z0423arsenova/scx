@@ -156,6 +156,9 @@ struct task_ctx {
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
 	u32 forked;		/* created by fork() after we attached */
 	u32 fresh;		/* forked and not run yet */
+	s32 forker;		/* pid of the task that forked it */
+	u64 bill;		/* CPU time it left unpaid when it died */
+	u64 owed;		/* CPU time its dead children left unpaid */
 	u32 due;		/* woke owing nothing and not run yet */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
 	u32 pw;			/* weight it joined the pack with */
@@ -768,10 +771,10 @@ static bool task_eligible(const struct task_ctx *t)
 }
 
 /*
- * An exiting task counts as eligible for its first slice_max_ns of CPU time.
- * What it still owes is forgotten when it is gone, whenever that is, and its
- * parent waits for it; a large process that takes longer to tear down waits
- * for its turn like anyone else.
+ * An exiting task counts as eligible for its first slice_max_ns of CPU time:
+ * its parent waits for it. What it then still owes, the task that forked it
+ * pays (see settle_children()). A large process that takes longer to tear down
+ * waits for its turn like anyone else.
  */
 static void let_exit(const struct task_struct *p, struct task_ctx *t)
 {
@@ -1510,6 +1513,32 @@ void BPF_STRUCT_OPS(cortex_runnable, struct task_struct *p, u64 enq_flags)
 		 (enq_flags & SCX_ENQ_WAKEUP);
 }
 
+/*
+ * @t goes to sleep, or dies. Dying, it leaves the CPU time it has not paid
+ * for to the task that forked it, or a loop of short children would get theirs
+ * for free: at most what it ran since it last slept, as the debit at fork was
+ * never CPU time. Going to sleep, it takes on what its dead children left it,
+ * and pays that off while it sleeps like any debt. Not when it wakes: it has
+ * the child's result to handle then.
+ */
+static void settle_children(const struct task_struct *p, struct task_ctx *t)
+{
+	u32 w = t->pw ? t->pw : 1;
+	u64 owed;
+
+	if (p->flags & PF_EXITING) {
+		owed = t->lag < 0 ? (u64)-t->lag * w / NICE0_WEIGHT : 0;
+		t->bill = owed < t->run_now ? owed : t->run_now;
+		return;
+	}
+	if (!READ_ONCE(t->owed))
+		return;
+	owed = __sync_lock_test_and_set(&t->owed, 0);
+	if (owed > slice_max_ns)
+		owed = slice_max_ns;
+	t->lag = vclamp(t->lag - (s64)(owed * NICE0_WEIGHT / w), lag_limit(w));
+}
+
 void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
 {
 	struct task_ctx *t;
@@ -1521,6 +1550,7 @@ void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
 	pack_leave(t);
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
+	settle_children(p, t);
 	t->run_avg += ((s64)t->run_now - (s64)t->run_avg) / 8;
 	t->run_now = 0;
 
@@ -1576,8 +1606,26 @@ s32 BPF_STRUCT_OPS(cortex_init_task, struct task_struct *p,
 		}
 	}
 	t->forked = args->fork;
+	t->forker = args->fork ? bpf_get_current_task_btf()->pid : 0;
 	t->need_pred = 1;
 	return 0;
+}
+
+void BPF_STRUCT_OPS(cortex_exit_task, struct task_struct *p,
+		    struct scx_exit_task_args *args)
+{
+	struct task_ctx *t = tctx_get(p), *ft;
+	struct task_struct *forker;
+
+	if (!t || !t->bill || !t->forker)
+		return;
+	forker = bpf_task_from_pid(t->forker);
+	if (!forker)
+		return;
+	ft = tctx_get(forker);
+	if (ft)
+		__sync_fetch_and_add(&ft->owed, t->bill);
+	bpf_task_release(forker);
 }
 
 static s32 init_fast_cpumask(void)
@@ -1650,6 +1698,7 @@ SCX_OPS_DEFINE(cortex_ops,
 	       .quiescent		= (void *)cortex_quiescent,
 	       .enable			= (void *)cortex_enable,
 	       .init_task		= (void *)cortex_init_task,
+	       .exit_task		= (void *)cortex_exit_task,
 	       .init			= (void *)cortex_init,
 	       .exit			= (void *)cortex_exit,
 	       .name			= "cortex");
