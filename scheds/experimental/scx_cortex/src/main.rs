@@ -348,7 +348,8 @@ impl<'a> Scheduler<'a> {
         let mut skel = scx_ops_open!(skel_builder, open_object, cortex_ops, open_opts)?;
 
         skel.struct_ops.cortex_ops_mut().exit_dump_len = opts.exit_dump_len;
-        skel.struct_ops.cortex_ops_mut().flags = *compat::SCX_OPS_ENQ_LAST;
+        skel.struct_ops.cortex_ops_mut().flags =
+            *compat::SCX_OPS_ENQ_LAST | *compat::SCX_OPS_ENQ_EXITING;
 
         // LLC ids from the topology, renumbered from 0.
         let mut llc_ids: BTreeMap<usize, u32> = BTreeMap::new();

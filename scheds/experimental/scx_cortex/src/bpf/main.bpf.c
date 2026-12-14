@@ -67,6 +67,7 @@
 char _license[] SEC("license") = "GPL";
 
 #ifndef PF_KTHREAD
+#define PF_EXITING		0x00000004
 #define PF_KTHREAD		0x00200000
 #endif
 
@@ -766,6 +767,18 @@ static bool task_eligible(const struct task_ctx *t)
 	       (s64)READ_ONCE(k->w) <= READ_ONCE(k->wv);
 }
 
+/*
+ * An exiting task counts as eligible for its first slice_max_ns of CPU time.
+ * What it still owes is forgotten when it is gone, whenever that is, and its
+ * parent waits for it; a large process that takes longer to tear down waits
+ * for its turn like anyone else.
+ */
+static void let_exit(const struct task_struct *p, struct task_ctx *t)
+{
+	if (p->flags & PF_EXITING)
+		t->due = t->run_now < slice_max_ns;
+}
+
 /* Charge the CPU time @p used since run_at; cut bursts at NN_CAP_NS. */
 static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 {
@@ -1041,6 +1054,7 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	if (t->need_pred)
 		predict_plain(p, t, now, slept_ns(t, now));
 	slice = task_slice(t);
+	let_exit(p, t);
 
 	/* the tick found it a fast CPU to move to */
 	if (t->promote) {
@@ -1377,8 +1391,10 @@ void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
 	 */
 	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
 		t = tctx_get(prev);
-		if (t)
+		if (t) {
 			account(prev, t, scx_bpf_now());
+			let_exit(prev, t);
+		}
 	}
 	if (!t) {
 		if (!take_remote(cpu, NULL, 0) &&
