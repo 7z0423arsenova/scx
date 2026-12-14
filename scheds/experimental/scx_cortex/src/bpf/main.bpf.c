@@ -616,9 +616,11 @@ static __always_inline void pack_rebase(struct pack *k)
 /*
  * A task that went to sleep owing CPU time (negative lag) pays it off while
  * it sleeps, as if it had stayed queued, not eligible, until it was even:
- * fair.c's DELAY_DEQUEUE and DELAY_ZERO. Queued, it would have seen V move at
- * w_pack / (w_pack + w) of what V moved without it. The debt never turns
- * into credit.
+ * fair.c's DELAY_DEQUEUE and DELAY_ZERO. That comes to this: it is even once V
+ * has passed the vruntime it left with, and until then it is put back there.
+ * (left_ref is V with the task still in, and taking it out moved V back; the
+ * lag is at the weight of the others, as pack_join() scales it up for the
+ * task's own.) The debt never turns into credit.
  */
 static __always_inline s64 debt_left(const struct task_ctx *t, u32 llc, u64 v, u64 sum, u32 w)
 {
@@ -629,10 +631,8 @@ static __always_inline s64 debt_left(const struct task_ctx *t, u32 llc, u64 v, u
 	moved = (s64)(v - t->left_ref);
 	if (moved <= 0)
 		return t->lag;
-	if (moved >= -2 * t->lag)	/* paid off, whatever the weights */
-		return 0;
-	moved = sdiv(moved * (s64)sum, sum + w);
-	return moved >= -t->lag ? 0 : t->lag + moved;
+	moved += t->lag;
+	return moved >= 0 ? 0 : sdiv(moved * (s64)sum, sum + w);
 }
 
 /*
