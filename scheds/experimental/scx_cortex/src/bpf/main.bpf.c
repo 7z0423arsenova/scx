@@ -156,6 +156,8 @@ struct task_ctx {
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
 	u32 forked;		/* created by fork() after we attached */
 	u32 fresh;		/* forked and not run yet */
+	u32 prepaid;		/* forked and has not used its fork debit yet */
+	u64 life;		/* CPU time since fork */
 	s32 forker;		/* pid of the task that forked it */
 	u64 bill;		/* CPU time it left unpaid when it died */
 	u64 owed;		/* CPU time its dead children left unpaid */
@@ -288,6 +290,10 @@ static u64 task_slice(const struct task_ctx *t)
 
 	if (slice < slice_min_ns)
 		slice = slice_min_ns;
+	/* charged at fork: let it use that in one go (see let_finish()) */
+	if (t->prepaid && t->life < fork_debit_ns &&
+	    slice < fork_debit_ns - t->life)
+		slice = fork_debit_ns - t->life;
 	if (slice > slice_max_ns)
 		slice = slice_max_ns;
 	return slice;
@@ -775,11 +781,20 @@ static bool task_eligible(const struct task_ctx *t)
  * its parent waits for it. What it then still owes, the task that forked it
  * pays (see settle_children()). A large process that takes longer to tear down
  * waits for its turn like anyone else.
+ *
+ * So does a forked task, once it has started, for the CPU time it was charged
+ * at fork. Put back in the queue after a first slice of 0.2 ms, owing the
+ * whole debit, a tool that needed 0.3 ms waited for a round of the CPU hogs.
  */
-static void let_exit(const struct task_struct *p, struct task_ctx *t)
+static void let_finish(const struct task_struct *p, struct task_ctx *t)
 {
-	if (p->flags & PF_EXITING)
+	if (p->flags & PF_EXITING) {
 		t->due = t->run_now < slice_max_ns;
+	} else if (t->prepaid && !t->fresh) {
+		t->due = t->life < fork_debit_ns;
+		if (!t->due)
+			t->prepaid = 0;
+	}
 }
 
 /* Charge the CPU time @p used since run_at; cut bursts at NN_CAP_NS. */
@@ -790,6 +805,7 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 	t->run_at = now;
 	t->burst_ns += ran;
 	t->run_now += ran;
+	t->life += ran;
 	dv = t->pack && t->pw ? ran * NICE0_WEIGHT / t->pw :
 				scale_by_task_weight_inverse(p, ran);
 	t->vruntime += dv;
@@ -1056,8 +1072,8 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	now = scx_bpf_now();
 	if (t->need_pred)
 		predict_plain(p, t, now, slept_ns(t, now));
+	let_finish(p, t);
 	slice = task_slice(t);
-	let_exit(p, t);
 
 	/* the tick found it a fast CPU to move to */
 	if (t->promote) {
@@ -1396,7 +1412,7 @@ void BPF_STRUCT_OPS(cortex_dispatch, s32 cpu, struct task_struct *prev)
 		t = tctx_get(prev);
 		if (t) {
 			account(prev, t, scx_bpf_now());
-			let_exit(prev, t);
+			let_finish(prev, t);
 		}
 	}
 	if (!t) {
@@ -1572,6 +1588,8 @@ void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
 		return;
 	t->lag = t->forked ? -(s64)fork_debit_ns : 0;
 	t->fresh = t->forked;
+	t->prepaid = t->forked;
+	t->life = 0;
 	t->pack = 0;
 	t->pend = 0;
 	t->left_pack = 0;
