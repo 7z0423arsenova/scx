@@ -1,8 +1,9 @@
 # scx_cortex
 
 A scheduler that predicts how long each task will run before it blocks again,
-its next CPU burst, with a small neural network that learns online inside the
-BPF program. The prediction sets the task's place in line, its time slice, the
+its next CPU burst, from an average of its past bursts or, with `--mode learn`,
+with a small neural network that learns online inside the BPF program. The
+network is off by default, see [below](#does-the-network-help). The prediction sets the task's place in line, its time slice, the
 CPU it runs on and whether it may preempt another task.
 
 ## Overview
@@ -13,7 +14,7 @@ of past bursts. It misses patterns: bursts that alternate long and short, that
 depend on how long the task slept or on who woke it, that are short in a
 request/response pair and long otherwise, or the first burst of a new task.
 
-When a task wakes up, a fixed-point network (`src/bpf/nn.h`) predicts the
+With `--mode learn`, when a task wakes up, a fixed-point network (`src/bpf/nn.h`) predicts the
 burst from the task's burst history, its sleep, its weight, the waker's own
 bursts and how often the task wakes others. The network's output corrects the
 exponential average, and its correction weights start at zero, so a fresh
@@ -53,17 +54,37 @@ The prediction also places tasks:
 - A waking task predicted to be at least 4x shorter than the task its LLC
   runs longest preempts that one when no CPU is idle.
 
-The network matters most where a task has no history of its own: a process
-just forked inherits its parent's average, which says little about it, while
-the network learns what new tasks usually run like. For tools that coding
-agents fork and wait on, that cut the tail latency of a tool call by an
-order of magnitude compared with scheduling on the average alone.
+## Does the network help?
+
+It predicts better, but the tasks don't run better. It matters most where a
+task has no history of its own: for the first burst of a tool that a coding
+agent forks, the average is off by a factor of 8 and the network by 1.7. In
+early versions that cut the tail latency of a tool call by an order of
+magnitude. Since then the rules for who is eligible and who pays for what have
+changed, and with them the difference is gone.
+
+To see whether a better network could help, `--mode off` (the average) and
+`--mode learn` were compared with a scheduler told how long each burst would
+be, and with one that took every burst for 1 ms. On 8 CPUs in a VM, medians of
+5 rounds:
+
+| p99 | all 1 ms | average | network | told |
+|---|---|---|---|---|
+| game loop wakeup next to 16 CPU hogs, us | 789 | 80 | 82 | 84 |
+| tool call next to 64 CPU hogs, ms | 2.13 | 1.26 | 1.10 | 1.21 |
+| 0.3 ms bursts among random 8 ms ones, ms | 3.91 | 3.97 | 4.00 | 3.58 |
+
+So a rough prediction is needed, and the average is good enough. Only where
+short and long bursts alternate at random does knowing the length help, by
+10%, and there no history tells which comes next. The one difference in favour
+of the network was a parallel build, with 9% more jobs done; the CPU hogs next
+to it did 7% less, and taking every burst for 1 ms did much the same.
 
 ## Typical Use Cases
 
 Desktops and laptops running interactive work next to CPU-intensive work:
 games, audio and video, a browser, while a build runs. Workloads whose burst
-lengths follow patterns benefit the most from the network.
+lengths repeat benefit the most.
 
 ## Production Ready?
 

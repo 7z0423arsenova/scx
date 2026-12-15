@@ -57,6 +57,9 @@
  *  - A waking task predicted to be much shorter than the longest-running
  *    task of its LLC preempts it when no CPU is idle.
  *
+ * The network is off by default (MODE_OFF): the exponential average alone
+ * gives the same latencies, and so does a perfect prediction, see README.md.
+ *
  * On CPU hotplug the kernel unloads the scheduler and the loader reloads it,
  * keeping the learned weights.
  */
@@ -395,6 +398,8 @@ __noinline int cortex_nn_learn(struct nn_cache *c, struct nn_grad *g,
  */
 static bool skip_network(const struct nn_hist *hs)
 {
+	if (mode == MODE_OFF)
+		return true;
 	return mode != MODE_EWMA && skip_easy && hs->nr >= 4 &&
 	       hs->err_ewma <= hs->err_nn && (bpf_get_prandom_u32() & 7);
 }

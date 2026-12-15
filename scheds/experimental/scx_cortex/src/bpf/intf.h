@@ -31,6 +31,7 @@ enum cortex_mode {
 	MODE_LEARN = 0,		/* predict with the network, keep learning */
 	MODE_FROZEN = 1,	/* predict with the network, stop learning */
 	MODE_EWMA = 2,		/* act on the exponential average, learn alongside */
+	MODE_OFF = 3,		/* act on the average, never run the network */
 };
 
 /*

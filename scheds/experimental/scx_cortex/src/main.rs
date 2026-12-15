@@ -63,6 +63,8 @@ enum Mode {
     Frozen,
     /// Act on the exponential average; the network learns alongside, for comparison.
     Ewma,
+    /// Act on the exponential average and never run the network.
+    Off,
 }
 
 /// scx_cortex: deadlines from CPU bursts predicted by a neural network that learns online.
@@ -122,8 +124,9 @@ struct Opts {
     #[clap(long)]
     no_preempt: bool,
 
-    /// What the scheduler acts on and whether the network learns.
-    #[clap(short = 'M', long, value_enum, default_value = "learn")]
+    /// What the scheduler acts on and whether the network runs and learns. "learn" turns the
+    /// network on.
+    #[clap(short = 'M', long, value_enum, default_value = "off")]
     mode: Mode,
 
     /// Learning rate: 2^-N per sample.
@@ -381,6 +384,7 @@ impl<'a> Scheduler<'a> {
             Mode::Learn => cortex_mode_MODE_LEARN,
             Mode::Frozen => cortex_mode_MODE_FROZEN,
             Mode::Ewma => cortex_mode_MODE_EWMA,
+            Mode::Off => cortex_mode_MODE_OFF,
         };
         rodata.no_preempt = opts.no_preempt;
         rodata.skip_easy = !opts.no_skip;
