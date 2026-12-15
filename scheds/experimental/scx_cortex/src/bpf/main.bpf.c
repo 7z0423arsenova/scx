@@ -87,14 +87,14 @@ const volatile u64 lag_ns = 20000ULL * 1000;
 const volatile u64 fast_min_ns = 1000ULL * 1000;
 const volatile u64 handoff_ns = 100ULL * 1000;
 /*
- * The lag a forked task starts with, as nice-0 vruntime owed: CFS's
- * START_DEBIT. With none, a task that forks children that exit right away
- * keeps V where it is: what each child ran leaves with it, and a CPU hog
- * queued behind them is never owed more. The debit puts a child's deadline
- * behind those of hogs that have waited. Only a debit as long as a hog's
- * request would put every child behind one of them, and that costs tools
- * forked now and then too much latency. With less, what holds a storm back is
- * that the task that forks pays for its own time.
+ * The CPU time a forked task owes when it starts: CFS's START_DEBIT. With
+ * none, a task that forks children that exit right away keeps V where it is:
+ * what each child ran leaves with it, and a CPU hog queued behind them is
+ * never owed more. The debit puts a child's deadline behind those of hogs
+ * that have waited. Only a debit as long as a hog's request would put every
+ * child behind one of them, and that costs tools forked now and then too much
+ * latency. With less, what holds a storm back is that the task that forks
+ * pays for its own time.
  */
 const volatile u64 fork_debit_ns;
 const volatile u64 train_gap_ns = 10ULL * 1000;
@@ -156,10 +156,11 @@ struct task_ctx {
 	u32 left_pack;		/* LLC of that pack + 1, or 0 */
 	u32 forked;		/* created by fork() after we attached */
 	u32 fresh;		/* forked and not run yet */
-	u32 prepaid;		/* forked and has not used its fork debit yet */
-	u64 life;		/* CPU time since fork */
+	u64 credit;		/* CPU time left of what it was charged at fork */
+	u32 prepaid;		/* that charge still stands: it has not slept yet */
 	s32 forker;		/* pid of the task that forked it */
 	u64 bill;		/* CPU time it left unpaid when it died */
+	bool billed;		/* took on such a debt when it last went to sleep */
 	u64 owed;		/* CPU time its dead children left unpaid */
 	u32 due;		/* woke owing nothing and not run yet */
 	u32 pack;		/* LLC of the pack it is in + 1, or 0 */
@@ -291,9 +292,8 @@ static u64 task_slice(const struct task_ctx *t)
 	if (slice < slice_min_ns)
 		slice = slice_min_ns;
 	/* charged at fork: let it use that in one go (see let_finish()) */
-	if (t->prepaid && t->life < fork_debit_ns &&
-	    slice < fork_debit_ns - t->life)
-		slice = fork_debit_ns - t->life;
+	if (slice < t->credit)
+		slice = t->credit;
 	if (slice > slice_max_ns)
 		slice = slice_max_ns;
 	return slice;
@@ -313,8 +313,8 @@ static u64 task_deadline(const struct task_struct *p, const struct task_ctx *t)
 	 * at most: it has no history of its own yet, and a tool taken for a CPU
 	 * hog waited 30 ms behind the others to run for 0.3.
 	 */
-	if (t->prepaid && t->life < fork_debit_ns && req > fork_debit_ns - t->life)
-		req = fork_debit_ns - t->life;
+	if (t->credit && req > t->credit)
+		req = t->credit;
 	/* a new task asks for half: fair.c's PLACE_DEADLINE_INITIAL */
 	if (t->fresh)
 		req /= 2;
@@ -674,15 +674,16 @@ static __always_inline s64 debt_left(const struct task_ctx *t, u32 llc, u64 v, u
  * @t of weight @w joins the pack of @llc with the lag it left with, less the
  * debt it paid while asleep: its vruntime is placed so that it has that lag
  * once V has moved toward it, as place_entity() does. The first member sets
- * V.
+ * V. Says whether it owes at most @grace of CPU time.
  */
-static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
+static bool pack_join(struct task_ctx *t, u32 llc, u32 w, u64 grace)
 {
 	struct pack *k = pack_of(llc);
 	s64 lag;
 	u64 v;
 	u32 c, dem;
 	u64 run, slp = t->slp_avg;
+	bool pass;
 
 	if (!k)
 		return false;
@@ -708,6 +709,8 @@ static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 	/* a lag kept at another weight, as reweight_entity() scales it */
 	if (t->pw && t->pw != w)
 		lag = sdiv(lag * (s64)t->pw, w);
+	/* @grace is CPU time, the lag is in vruntime */
+	pass = lag >= 0 || (u64)-lag * w / NICE0_WEIGHT <= grace;
 	if (k->w)
 		lag = sdiv(lag * (s64)(k->w + w), k->w);
 	t->vruntime = v - lag;
@@ -721,7 +724,7 @@ static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 	t->pack = llc + 1;
 	t->pw = w;
 	t->dem = dem;
-	return lag >= 0;
+	return pass;
 }
 
 /* @t leaves its pack and keeps its lag, bounded, for the next join. */
@@ -816,11 +819,23 @@ static void let_finish(const struct task_struct *p, struct task_ctx *t)
 {
 	if (p->flags & PF_EXITING) {
 		t->due = t->run_now < slice_max_ns;
-	} else if (t->prepaid && !t->fresh) {
-		t->due = t->life < fork_debit_ns;
-		if (!t->due)
-			t->prepaid = 0;
+	} else if (t->credit && !t->fresh) {
+		t->due = 1;
 	}
+}
+
+/*
+ * @t ran for @ran: how much of it to charge. A forked task was charged for the
+ * first of it in advance. Once it has slept that debt is paid off, or on its
+ * way to be, and it pays for what it runs; the rest of the credit then only
+ * says how new it is.
+ */
+static u64 use_credit(struct task_ctx *t, u64 ran)
+{
+	u64 used = ran < t->credit ? ran : t->credit;
+
+	t->credit -= used;
+	return t->prepaid ? ran - used : ran;
 }
 
 /* Charge the CPU time @p used since run_at; cut bursts at NN_CAP_NS. */
@@ -831,7 +846,7 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 	t->run_at = now;
 	t->burst_ns += ran;
 	t->run_now += ran;
-	t->life += ran;
+	ran = use_credit(t, ran);
 	dv = t->pack && t->pw ? ran * NICE0_WEIGHT / t->pw :
 				scale_by_task_weight_inverse(p, ran);
 	t->vruntime += dv;
@@ -847,7 +862,7 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 		u32 llc = t->pack - 1;
 
 		pack_leave(t);
-		pack_join(t, llc, p->scx.weight);
+		pack_join(t, llc, p->scx.weight, 0);
 	} else if (t->pack) {
 		u32 llc = t->pack - 1, c = llc_cpus[llc & (MAX_LLCS - 1)];
 		struct pack *k = pack_of(llc);
@@ -855,7 +870,7 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 
 		if (reweigh(t->pw, p->scx.weight, tot, nr, c)) {
 			pack_leave(t);
-			pack_join(t, llc, p->scx.weight);
+			pack_join(t, llc, p->scx.weight, 0);
 		}
 	}
 
@@ -1154,7 +1169,7 @@ void BPF_STRUCT_OPS(cortex_enqueue, struct task_struct *p, u64 enq_flags)
 	dst_llc = llc_of(dst >= 0 ? dst : victim >= 0 ? victim : cpu);
 	if (t->pack && t->pack - 1 != dst_llc) {
 		pack_leave(t);
-		pack_join(t, dst_llc, p->scx.weight);
+		pack_join(t, dst_llc, p->scx.weight, 0);
 		deadline = task_deadline(p, t);
 	}
 	/*
@@ -1506,7 +1521,7 @@ void BPF_STRUCT_OPS(cortex_running, struct task_struct *p)
 	cpu = scx_bpf_task_cpu(p);
 	if (t->pack != llc_of(cpu) + 1) {
 		pack_leave(t);
-		pack_join(t, llc_of(cpu), p->scx.weight);
+		pack_join(t, llc_of(cpu), p->scx.weight, 0);
 	}
 
 	r = cpu_run_get();
@@ -1534,10 +1549,39 @@ void BPF_STRUCT_OPS(cortex_stopping, struct task_struct *p, bool runnable)
 		r->req = 0;
 }
 
+/*
+ * @t, which is asleep or about to be, owes what its dead children left it, up
+ * to the most any task may owe.
+ */
+static void take_bill(struct task_ctx *t)
+{
+	u32 w = t->pw ? t->pw : 1;
+	u64 owed;
+
+	owed = __sync_lock_test_and_set(&t->owed, 0);
+	t->lag = vclamp(t->lag - (s64)(owed * NICE0_WEIGHT / w), lag_limit(w));
+}
+
+/* Is it a child @p forked that wakes it, by dying? */
+static bool woken_by_child(const struct task_struct *p)
+{
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *c;
+
+	if (!(cur->flags & PF_EXITING))
+		return false;
+	c = tctx_get(cur);
+	return c && c->forker == p->pid;
+}
+
+/* what a task may owe and still run right away when its dying child wakes it */
+#define REAP_GRACE_NS		1000000ULL
+
 /* Runnable again: join the pack of the LLC it is placed in. */
 void BPF_STRUCT_OPS(cortex_runnable, struct task_struct *p, u64 enq_flags)
 {
 	struct task_ctx *t = tctx_get(p);
+	u64 grace = 0;
 
 	if (!t)
 		return;
@@ -1547,7 +1591,24 @@ void BPF_STRUCT_OPS(cortex_runnable, struct task_struct *p, u64 enq_flags)
 		t->slp_avg += ((s64)slp - (s64)t->slp_avg) / 8;
 	}
 	pack_leave(t);
-	t->due = pack_join(t, llc_of(scx_bpf_task_cpu(p)), p->scx.weight) &&
+	if (enq_flags & SCX_ENQ_WAKEUP) {
+		/*
+		 * A shell that forks a tool and waits for it owes the 50 us the
+		 * fork took, and next to many CPU hogs V takes milliseconds to
+		 * make up for that. So let it owe a little when its dying child
+		 * wakes it, but not if it owes for other children: then a fork
+		 * loop would always run on credit.
+		 *
+		 * A child sends its bill once it is off the CPU, and its parent
+		 * may be asleep again by then: at any other wakeup, count it as
+		 * if it had been there in time.
+		 */
+		if (woken_by_child(p))
+			grace = t->billed ? 0 : REAP_GRACE_NS;
+		else if (READ_ONCE(t->owed))
+			take_bill(t);
+	}
+	t->due = pack_join(t, llc_of(scx_bpf_task_cpu(p)), p->scx.weight, grace) &&
 		 (enq_flags & SCX_ENQ_WAKEUP);
 }
 
@@ -1569,10 +1630,9 @@ static void settle_children(const struct task_struct *p, struct task_ctx *t)
 		t->bill = owed < t->run_now ? owed : t->run_now;
 		return;
 	}
-	if (!READ_ONCE(t->owed))
-		return;
-	owed = __sync_lock_test_and_set(&t->owed, 0);
-	t->lag = vclamp(t->lag - (s64)(owed * NICE0_WEIGHT / w), lag_limit(w));
+	t->billed = READ_ONCE(t->owed) != 0;
+	if (t->billed)
+		take_bill(t);
 }
 
 void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
@@ -1586,6 +1646,7 @@ void BPF_STRUCT_OPS(cortex_quiescent, struct task_struct *p, u64 deq_flags)
 	pack_leave(t);
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
+	t->prepaid = 0;
 	settle_children(p, t);
 	t->run_avg += ((s64)t->run_now - (s64)t->run_avg) / 8;
 	t->run_now = 0;
@@ -1606,10 +1667,11 @@ void BPF_STRUCT_OPS(cortex_enable, struct task_struct *p)
 
 	if (!t)
 		return;
-	t->lag = t->forked ? -(s64)fork_debit_ns : 0;
-	t->fresh = t->forked;
+	t->credit = t->forked ? fork_debit_ns : 0;
 	t->prepaid = t->forked;
-	t->life = 0;
+	t->fresh = t->forked;
+	t->pw = p->scx.weight ? p->scx.weight : 1;
+	t->lag = -(s64)(t->credit * NICE0_WEIGHT / t->pw);
 	t->pack = 0;
 	t->pend = 0;
 	t->left_pack = 0;
