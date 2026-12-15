@@ -579,6 +579,24 @@ static __always_inline u32 eff_weight(u32 w, u64 run, u64 slp, u64 others,
 			       nr, c);
 }
 
+/*
+ * Should a task of weight @own, in a pack of @nr tasks and weight @tot with
+ * @pw, join again for another weight? At once when it has more than
+ * feasible_weight() allows: its lag would grow for as long as that lasts, and
+ * the others' fall. A task held below its own weight can wait until it may
+ * have twice as much.
+ */
+static __always_inline bool reweigh(u32 pw, u32 own, u64 tot, u64 nr, u32 c)
+{
+	u64 cap = tot > pw && c > 1 ? (tot - pw) / (c - 1) : 0;
+
+	if (!cap)
+		return false;
+	if (nr > c && pw > cap)
+		return true;
+	return pw < own && (nr <= c || cap >= 2 * (u64)pw);
+}
+
 static struct pack *pack_of(u32 llc)
 {
 	return bpf_map_lookup_elem(&packs, &llc);
@@ -685,7 +703,8 @@ static bool pack_join(struct task_ctx *t, u32 llc, u32 w)
 	if (k->dem + dem > c * 512)
 		slp = 0;
 	w = eff_weight(w, run, slp, k->w, k->nr + 1, c);
-	lag = vclamp(debt_left(t, llc, v, k->w, w), VDIST_MAX);
+	/* at the weight it left with: that is what taking it out moved V by */
+	lag = vclamp(debt_left(t, llc, v, k->w, t->pw ? t->pw : w), VDIST_MAX);
 	/* a lag kept at another weight, as reweight_entity() scales it */
 	if (t->pw && t->pw != w)
 		lag = sdiv(lag * (s64)t->pw, w);
@@ -821,7 +840,7 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 	/*
 	 * Boosted, but now running long: back to its own weight. Or held
 	 * below its own weight to stay feasible (see feasible_weight()), while
-	 * the others' weight has since moved by half or more: join again.
+	 * the others' weight has since changed: join again (see reweigh()).
 	 */
 	if (t->pack && t->pw > p->scx.weight &&
 	    t->run_now > 2 * t->run_avg + slice_max_ns) {
@@ -833,12 +852,8 @@ static void account(struct task_struct *p, struct task_ctx *t, u64 now)
 		u32 llc = t->pack - 1, c = llc_cpus[llc & (MAX_LLCS - 1)];
 		struct pack *k = pack_of(llc);
 		u64 tot = k ? READ_ONCE(k->w) : 0, nr = k ? READ_ONCE(k->nr) : 0;
-		u64 cap = tot > t->pw && c > 1 ? (tot - t->pw) / (c - 1) : 0;
 
-		/* feasible_weight() would now give it twice or half as much */
-		if (cap && ((nr > c && t->pw > 2 * cap) ||
-			    (t->pw < p->scx.weight &&
-			     (nr <= c || cap >= 2 * (u64)t->pw)))) {
+		if (reweigh(t->pw, p->scx.weight, tot, nr, c)) {
 			pack_leave(t);
 			pack_join(t, llc, p->scx.weight);
 		}
@@ -1557,8 +1572,6 @@ static void settle_children(const struct task_struct *p, struct task_ctx *t)
 	if (!READ_ONCE(t->owed))
 		return;
 	owed = __sync_lock_test_and_set(&t->owed, 0);
-	if (owed > slice_max_ns)
-		owed = slice_max_ns;
 	t->lag = vclamp(t->lag - (s64)(owed * NICE0_WEIGHT / w), lag_limit(w));
 }
 
